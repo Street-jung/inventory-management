@@ -4413,6 +4413,38 @@ def admin_save_settings():
         "drive_sync": sync_res
     })
 
+@app.route('/api/settlement-due-dates', methods=['GET'])
+def settlement_due_dates():
+    try:
+        result = _call_gas_bridge('settlement_due_load', retries=0)
+        if not result.get('success') or not isinstance(result.get('dates'), dict):
+            return jsonify(success=False, code='SETTLEMENT_DUE_LOAD_FAILED'), 503
+        return jsonify(success=True, dates=result['dates'])
+    except Exception:
+        return jsonify(success=False, code='SETTLEMENT_DUE_LOAD_FAILED'), 503
+
+
+@app.route('/api/admin/settlement-due-date', methods=['POST'])
+@require_admin
+def save_settlement_due_date():
+    body = request.get_json(silent=True) or {}
+    invoice_id = str(body.get('invoice_id') or '').strip()
+    due = str(body.get('due_date') or '').strip()
+    try:
+        if not re.fullmatch(r'[0-9A-Za-z-]{8,64}', invoice_id) or (due and date.fromisoformat(due).isoformat() != due):
+            raise ValueError('invalid')
+    except (ValueError, TypeError):
+        return jsonify(success=False, code='SETTLEMENT_DUE_INVALID'), 400
+    try:
+        result = _call_gas_bridge('settlement_due_save',
+                                  payload={'invoice_id': invoice_id, 'due_date': due}, retries=0)
+        if not result.get('success') or not isinstance(result.get('dates'), dict):
+            return jsonify(success=False, code='SETTLEMENT_DUE_SAVE_FAILED'), 503
+        return jsonify(success=True, dates=result['dates'])
+    except Exception:
+        return jsonify(success=False, code='SETTLEMENT_DUE_SAVE_FAILED'), 503
+
+
 @app.route("/api/admin/drive/sync-now", methods=["POST"])
 @require_admin
 def admin_drive_sync_now():
@@ -5441,20 +5473,20 @@ HTML_TEMPLATE = r"""
                 <div class="text-[11px] font-bold text-slate-700">홈택스·하나은행 자료 (주 1회 수동 업로드)</div>
                 <div id="weeklyUploadStatusRow" class="grid grid-cols-1 sm:grid-cols-3 gap-2"></div>
             </div>
-            <!-- 1. 최상단 정산 데드라인 배너 (settlements 데이터) -->
+            <!-- 1. 계산서별 정산 내역 -->
             <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-xs space-y-3">
                 <div class="flex flex-wrap gap-2 items-center justify-between border-b border-slate-100 pb-2.5">
                     <div class="flex flex-wrap items-center gap-2">
                         <div class="w-6 h-6 rounded-md bg-indigo-50 text-indigo-600 flex items-center justify-center text-xs">
                             <i class="fa-solid fa-bell"></i>
                         </div>
-                        <span class="font-bold text-xs text-slate-900">세금계산서 상계 정산 알람</span>
-                        <span class="text-[11px] text-slate-400">플랜디에이 등 파트너사 월별 정산 대조 현황</span>
+                        <span class="font-bold text-xs text-slate-900">정산 내역확인</span>
+                        <span class="text-[11px] text-slate-400">홈택스 매출·매입 계산서와 하나은행 입출금 대조</span>
                     </div>
                     <span id="settlementCountBadge" class="px-2 py-0.5 rounded text-[10px] font-bold bg-indigo-50 text-indigo-700">0건</span>
                 </div>
-                <div id="settlementListContainer" class="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    <!-- Cards -->
+                <div id="settlementListContainer" class="overflow-x-auto">
+                    <!-- Invoice table -->
                 </div>
             </div>
 
@@ -5564,6 +5596,7 @@ HTML_TEMPLATE = r"""
                         <span class="font-bold text-xs text-slate-900">최근 입출금 거래내역</span>
                         <span id="cfRecentCountBadge" class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-100 text-slate-600">0건</span>
                         <span id="cfActiveFilterBadge" class="hidden px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">전체</span>
+                        <button type="button" id="btnToggleCfRecent" aria-expanded="false" aria-controls="cfRecentBody" onclick="toggleCfRecent()" class="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-600 cursor-pointer">펼치기 ▾</button>
                     </div>
                     <div class="flex flex-wrap items-center gap-2">
                         <button type="button" onclick="openManualTxModal()" class="px-3 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 rounded-lg text-xs font-semibold transition whitespace-nowrap flex items-center gap-1.5 shadow-xs cursor-pointer">
@@ -5576,6 +5609,7 @@ HTML_TEMPLATE = r"""
                         </button>
                     </div>
                 </div>
+                <div id="cfRecentBody" class="hidden">
                 <div class="detail-view-toggle" role="group" aria-label="목록 표시 방식">
                     <button type="button" id="cashflowCompactButton" aria-pressed="true" onclick="setDetailTableView('cashflow', false)">모바일 뷰</button>
                     <button type="button" id="cashflowTableButton" aria-pressed="false" onclick="setDetailTableView('cashflow', true)">전체 표 보기</button>
@@ -5604,6 +5638,7 @@ HTML_TEMPLATE = r"""
                         <i id="iconToggleCfShowAll" class="fa-solid fa-angles-down text-slate-400"></i>
                         <span id="textToggleCfShowAll">전체 내역 보기</span>
                     </button>
+                </div>
                 </div>
             </div>
         </section>
@@ -5739,7 +5774,7 @@ HTML_TEMPLATE = r"""
                         <!-- JS 렌더링 -->
                     </div>
                     <div class="pt-2 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-500">
-                        <span id="pnlChartSummaryText">10월 마케팅·광고비 집행 확대로 기여이익 적자(-144만 원) 발생</span>
+                        <span id="pnlChartSummaryText">월별 매출·비용·기여이익 추이</span>
                         <span class="text-[10px] text-slate-400">바 클릭 시 해당 월로 이동</span>
                     </div>
                 </div>
@@ -5754,11 +5789,11 @@ HTML_TEMPLATE = r"""
                         <div class="py-3">
                             <div class="flex flex-wrap gap-2 items-center justify-between text-[11px] text-slate-500 mb-1.5">
                                 <span>매출액 대비 구성비</span>
-                                <span id="pnlStructureSummary">원가 0% · 수수료 0% · 기여이익 0%</span>
+                                <span id="pnlStructureSummary">원가·정책비용 0% · 수수료 0% · 기여이익 0%</span>
                             </div>
                             <!-- 누적 스택 바 -->
                             <div class="w-full bg-slate-100 rounded-lg h-7 p-1 flex overflow-hidden gap-1">
-                                <div id="pnlBarCost" class="bg-rose-500 h-full text-[11px] text-white flex items-center justify-center font-mono font-bold transition-all duration-500" style="width: 25.8%" title="매출원가">25.8%</div>
+                                <div id="pnlBarCost" class="bg-rose-500 h-full text-[11px] text-white flex items-center justify-center font-mono font-bold transition-all duration-500" style="width: 25.8%" title="원가·정책비용">25.8%</div>
                                 <div id="pnlBarFees" class="bg-amber-500 h-full text-[11px] text-white flex items-center justify-center font-mono font-bold transition-all duration-500" style="width: 11.7%" title="판매수수료">11.7%</div>
                                 <div id="pnlBarProfit" class="bg-emerald-500 h-full text-[11px] text-white flex items-center justify-center font-mono font-bold transition-all duration-500" style="width: 62.5%" title="기여이익">62.5%</div>
                             </div>
@@ -5769,7 +5804,7 @@ HTML_TEMPLATE = r"""
                     <div class="grid grid-cols-3 gap-2 pt-2 border-t border-slate-100 text-center">
                         <div class="bg-rose-50/60 rounded-lg p-2 border border-rose-100">
                             <div class="text-[10px] text-rose-700 font-semibold flex items-center justify-center gap-1">
-                                <span class="w-1.5 h-1.5 rounded-full bg-rose-500"></span>원가
+                                <span class="w-1.5 h-1.5 rounded-full bg-rose-500"></span>원가·정책비용
                             </div>
                             <div id="pnlCostCard" class="text-xs font-bold font-mono text-slate-900 mt-0.5">0원</div>
                         </div>
@@ -5815,7 +5850,7 @@ HTML_TEMPLATE = r"""
                                 <th class="py-2.5 px-3 min-w-[140px]">구분 / 항목</th>
                                 <th class="py-2.5 px-2 text-center w-20 font-mono">건수 / 수량</th>
                                 <th class="py-2.5 px-2.5 text-right w-28 font-mono">매출액(원)</th>
-                                <th class="py-2.5 px-2.5 text-right w-28 font-mono">매출원가(원)</th>
+                                <th class="py-2.5 px-2.5 text-right w-28 font-mono">원가·정책비용(원)</th>
                                 <th class="py-2.5 px-2.5 text-right w-28 font-mono">정산비용·수수료(원)</th>
                                 <th class="py-2.5 px-2.5 text-right w-28 font-mono">기여이익(원)</th>
                                 <th class="py-2.5 px-3 text-right w-24 font-mono">마진율</th>
@@ -7584,6 +7619,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                 updateTabLockUI();
             }
             if (allMasterData.length > 0) renderMasterTable();
+            if (currentDashboardData) renderSettlementTable(currentDashboardData);
             const pdEl = document.getElementById('productDetailModal');
             if (pdEl && !pdEl.classList.contains('hidden') && currentDetailProdId) {
                 renderProductDetailModal(currentDetailProdId);
@@ -12960,8 +12996,18 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             }
         }
 
+        function toggleCfRecent(open) {
+            const body = document.getElementById('cfRecentBody'), btn = document.getElementById('btnToggleCfRecent');
+            if (!body || !btn) return;
+            const show = open === undefined ? body.classList.contains('hidden') : open;
+            body.classList.toggle('hidden', !show);
+            btn.setAttribute('aria-expanded', String(show));
+            btn.textContent = show ? '접기 ▴' : '펼치기 ▾';
+        }
+
         function setCashflowFilter(filterType) {
             currentCashflowFilter = filterType;
+            toggleCfRecent(true);
             document.querySelectorAll('.cf-pill').forEach(btn => {
                 if (btn.getAttribute('data-cf') === filterType) {
                     btn.className = 'cf-pill status-pill bg-slate-100/80 border border-slate-900 ring-1 ring-slate-900 rounded-xl px-3 py-2 text-left transition cursor-pointer';
@@ -16392,6 +16438,70 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             return 'raw_material';
         }
 
+        let settlementDueDates = null;
+        let settlementDueLoading = false;
+        async function loadSettlementDueDates() {
+            settlementDueLoading = true;
+            try {
+                const response = await fetch('/api/settlement-due-dates', { cache: 'no-store' });
+                const result = await response.json();
+                if (!response.ok || !result.success) throw new Error('약정일 불러오기 실패');
+                settlementDueDates = result.dates || {};
+                if (currentDashboardData) renderSettlementTable(currentDashboardData);
+            } catch (error) {
+                settlementDueDates = {};
+                if (currentDashboardData) renderSettlementTable(currentDashboardData);
+            } finally { settlementDueLoading = false; }
+        }
+        async function saveSettlementDueDate(invoiceId) {
+            const input = document.querySelector('[data-settlement-due="' + invoiceId + '"]');
+            if (!input) return;
+            try {
+                const response = await adminFetch('/api/admin/settlement-due-date', {
+                    method: 'POST', body: JSON.stringify({ invoice_id: invoiceId, due_date: input.value })
+                });
+                const result = await response.json();
+                if (!response.ok || !result.success) throw new Error('약정일 저장 실패');
+                settlementDueDates = result.dates;
+                renderSettlementTable(currentDashboardData);
+                notifyUser('약정 지급 예정일을 Drive에 저장했습니다.', 'success');
+            } catch (error) { notifyUser('약정일을 저장하지 못했습니다. 다시 확인해주세요.', 'error'); }
+        }
+        function renderSettlementTable(d) {
+            const box = document.getElementById('settlementListContainer');
+            const badge = document.getElementById('settlementCountBadge');
+            if (!box || !d) return;
+            let rows = ((d.settlements || {}).invoice_items || []);
+            const settlements = d.settlements || {};
+            const dueNotice = settlements.settlement_due_status === 'SETTLEMENT_DUE_UNCONNECTED' ? '약정일 미연결' :
+                settlements.settlement_due_status === 'SETTLEMENT_DUE_STALE' ? '약정일 이전 사본 사용' : '';
+            const reviewCount = settlements.invoice_unclassified_count || 0;
+            const notice = `<p class="px-2 py-1 text-xs text-amber-800">${dueNotice}${dueNotice && reviewCount ? ' · ' : ''}${reviewCount ? `미분류 계산서 ${reviewCount}건 확인필요` : ''}</p>`;
+            if (currentCashflowMonth !== 'all') rows = rows.filter(row => String(row.issue_date || '').startsWith(currentCashflowMonth));
+            if (badge) badge.innerText = rows.length + '건';
+            if (!rows.length) { box.innerHTML = notice + '<p class="py-6 text-center text-xs text-slate-500">해당 월 계산서가 없습니다.</p>'; return; }
+            const asOf = String((d.metadata || {}).as_of || '').slice(0, 10);
+            box.innerHTML = notice + `<table class="w-full min-w-[960px] text-xs text-left"><thead class="bg-slate-100 text-slate-700"><tr>
+                <th class="p-2">구분·작성일</th><th class="p-2">거래처·승인번호</th><th class="p-2 text-right">계산서 금액</th>
+                <th class="p-2">하나은행 거래일·금액 / 상계·정산금 차감</th><th class="p-2 text-right">남은 금액</th><th class="p-2">약정 지급 예정일</th><th class="p-2">상태</th>
+                </tr></thead><tbody>${rows.map(row => {
+                    const due = (settlementDueDates && settlementDueDates[row.invoice_id]) || row.due_date || '';
+                    const status = row.status === '확인필요' ? '확인필요' : row.payout_deducted_amount > 0 ? '정산완료(정산금 차감)' : row.outstanding_amount <= 0 ? '정산완료' : row.paid_amount > 0 ? '일부' :
+                        (due && asOf && due < asOf ? '미정산-기한 지남' : '미정산-기한 전');
+                    const warn = status !== '정산완료' && status !== '정산완료(정산금 차감)';
+                    const bankMatches = (row.matches || []).map(tx => `${escapeHtml(tx.transaction_date)} · ${fmtWon(tx.amount)}`).join('<br>');
+                    const matches = [bankMatches, row.offset_amount > 0 ? `계산서 상계 · ${fmtWon(row.offset_amount)}` : '', row.payout_deducted_amount > 0 ? `정산금 차감 · ${fmtWon(row.payout_deducted_amount)}` : ''].filter(Boolean).join('<br>') || '대조 거래 없음';
+                    const editor = isAdminMode ? `<input type="date" data-settlement-due="${escapeHtml(row.invoice_id)}" value="${escapeHtml(due)}" class="border rounded p-1 text-xs"><button type="button" onclick="saveSettlementDueDate('${escapeHtml(row.invoice_id)}')" class="ml-1 text-indigo-700 font-bold">저장</button>` : escapeHtml(due || '-');
+                    return `<tr class="border-t ${warn ? 'bg-rose-50' : 'bg-white'}">
+                        <td class="p-2">${escapeHtml(row.invoice_type)}<br>${escapeHtml(row.issue_date)}</td>
+                        <td class="p-2 font-medium">${escapeHtml(row.customer)}<br><span class="font-mono text-slate-500">${escapeHtml(row.invoice_id)}</span></td>
+                        <td class="p-2 text-right font-mono">${fmtWon(row.total_amount)}</td><td class="p-2">${matches}</td>
+                        <td class="p-2 text-right font-mono ${warn ? 'font-bold text-rose-700' : ''}">${fmtWon(row.outstanding_amount)}</td>
+                        <td class="p-2">${editor}</td><td class="p-2 font-bold ${warn ? 'text-rose-700' : 'text-emerald-700'}">${status}</td>
+                    </tr>`;
+                }).join('')}</tbody></table>`;
+        }
+
         function renderCashFlowTab(d, autoStatus = null) {
             if (!d) return;
             renderWeeklyUploadStatusRow(d);
@@ -16446,107 +16556,12 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                 const allDates = allTx.map(t => String(t.date || t.datetime || '').slice(0, 10)).filter(Boolean).sort();
                 const txStart = meta.bank_transaction_start || (allDates.length > 0 ? allDates[0] : '-');
                 const txEnd = meta.bank_transaction_end || (allDates.length > 0 ? allDates[allDates.length - 1] : repDate);
-                const effectiveAutoStatus = (typeof currentAutomationStatus !== 'undefined' ? currentAutomationStatus : null) || (d && d._automation_status) || null;
-                const bankSt = resolveChannelAutomationState('bank', effectiveAutoStatus, d);
-                const bankBadge = bankSt ? ` · 하나은행 원장: <span class="px-1.5 py-0.2 rounded text-[10px] font-bold ${bankSt.badgeClass}">${bankSt.stateLabel}</span> (${bankSt.detailNote})` : '';
-                periodEl.innerHTML = `<span>기준일: <strong class="font-mono text-slate-700 font-bold">${repDate}</strong> · 은행 거래 집계: ${txStart} ~ ${txEnd}${bankBadge}</span>`;
+                // 은행은 주 1회 수동 업로드(11-21 결정): 상태는 상단 주간 업로드 카드가 보여 주므로 옛 자동수집 배지는 표시하지 않는다(11-29).
+                periodEl.innerHTML = `<span>기준일: <strong class="font-mono text-slate-700 font-bold">${repDate}</strong> · 은행 거래 집계: ${txStart} ~ ${txEnd}</span>`;
             }
 
-            // 2. 상단 정산 알람 배너 (settlements) - 선택 월 동기화
-            const stListContainer = document.getElementById('settlementListContainer');
-            const stBadge = document.getElementById('settlementCountBadge');
-            const settlements = d.settlements || {};
-            let items = settlements.items || [];
-            if (currentCashflowMonth !== 'all') {
-                items = items.filter(it => {
-                    const noteStr = String(it.note || it.memo || '');
-                    if (noteStr.includes(currentCashflowMonth)) return true;
-                    if (it.issue_date && String(it.issue_date).startsWith(currentCashflowMonth)) return true;
-                    return false;
-                });
-            }
-            if (stBadge) stBadge.innerText = items.length + '건';
-
-            if (stListContainer) {
-                if (items.length === 0) {
-                    stListContainer.innerHTML = '<div class="col-span-full py-6 text-center text-xs text-slate-400 bg-slate-50/70 rounded-xl">해당 월에 등록된 정산 알람 내역이 없습니다.</div>';
-                } else {
-                    stListContainer.innerHTML = items.map(it => {
-                        const isCompleted = String(it.status || '').includes('완료') || (it.outstanding_amount === 0 && (it.paid_amount > 0 || it.net_amount > 0));
-                        const isOverdue = !isCompleted && (!!it.is_overdue || (it.due_date && new Date(it.due_date) < new Date()));
-                        const cardBorder = isOverdue ? 'border-rose-300 bg-rose-50/60' : (isCompleted ? 'border-emerald-200 bg-emerald-50/20' : 'border-indigo-100 bg-slate-50/40');
-                        const badgeStyle = isOverdue ? 'bg-rose-100 text-rose-700 font-bold' : (isCompleted ? 'bg-emerald-50 text-emerald-700 font-semibold' : 'bg-indigo-50 text-indigo-700 font-semibold');
-
-                        let dDayBadge = '';
-                        if (isCompleted) {
-                            dDayBadge = '<span class="px-2 py-0.5 text-[10px] font-bold rounded-md bg-emerald-600 text-white shrink-0">✓ 정산 완료</span>';
-                        } else if (it.due_date) {
-                            try {
-                                const due = new Date(it.due_date);
-                                const now = new Date();
-                                const diffDays = Math.ceil((due - now) / (1000 * 60 * 60 * 24));
-                                if (diffDays < 0) {
-                                    dDayBadge = '<span class="px-2 py-0.5 text-[10px] font-bold rounded-md bg-rose-600 text-white shrink-0">🚨 입금기한 경과</span>';
-                                } else if (diffDays <= 30) {
-                                    dDayBadge = `<span class="px-2 py-0.5 text-[10px] font-bold rounded-md bg-indigo-600 text-white shrink-0">D-${diffDays} 남음</span>`;
-                                }
-                            } catch (e) {}
-                        }
-
-                        let amountBlock = '';
-                        if (isCompleted) {
-                            amountBlock = `
-                                <div class="flex items-center justify-between text-xs py-1 border-b border-slate-100">
-                                    <span class="text-slate-500 font-medium">정산 입금완료</span>
-                                    <span class="font-mono font-black text-emerald-600 text-base">${fmtWon(it.paid_amount || it.net_amount)}</span>
-                                </div>
-                                <div class="flex items-center justify-between text-[11px] text-slate-400 py-0.5">
-                                    <span>매출계산서 / 매입상계</span>
-                                    <span class="font-mono">${fmtWon(it.sales_amount)} / -${fmtWon(it.purchase_offset)}</span>
-                                </div>
-                            `;
-                        } else if (it.net_amount !== null && it.net_amount !== undefined) {
-                            amountBlock = `
-                                <div class="flex items-center justify-between text-xs py-1 border-b border-slate-100">
-                                    <span class="text-slate-500 font-medium">순입금예정액</span>
-                                    <span class="font-mono font-black text-indigo-700 text-base">${fmtWon(it.net_amount)}</span>
-                                </div>
-                                <div class="flex items-center justify-between text-[11px] text-slate-400 py-0.5">
-                                    <span>매출계산서 / 매입상계</span>
-                                    <span class="font-mono">${fmtWon(it.sales_amount)} / -${fmtWon(it.purchase_offset)}</span>
-                                </div>
-                            `;
-                        } else if (it.paid_amount !== null && it.paid_amount !== undefined) {
-                            amountBlock = `
-                                <div class="flex items-center justify-between text-xs py-1 border-b border-slate-100">
-                                    <span class="text-slate-500 font-medium">정산 입금완료</span>
-                                    <span class="font-mono font-black text-emerald-600 text-base">${fmtWon(it.paid_amount)}</span>
-                                </div>
-                            `;
-                        }
-
-                        return `
-                            <div class="rounded-xl border ${cardBorder} p-3.5 shadow-xs space-y-2 bg-white">
-                                <div class="flex items-center justify-between gap-2">
-                                    <div class="flex items-center gap-2">
-                                        <span class="font-bold text-sm text-slate-900">${it.customer}</span>
-                                        <span class="px-2 py-0.5 text-[10px] rounded-md ${badgeStyle}">${it.status}</span>
-                                    </div>
-                                    ${dDayBadge}
-                                </div>
-                                <div class="bg-slate-50/80 rounded-lg p-2.5 space-y-1">
-                                    ${amountBlock}
-                                    <div class="flex items-center justify-between text-[11px] text-slate-500 pt-0.5">
-                                        <span>약정 입금기한</span>
-                                        <span class="font-mono font-bold ${isOverdue ? 'text-rose-600' : 'text-slate-800'}">${it.due_date || '-'}</span>
-                                    </div>
-                                </div>
-                                ${(it.note || it.memo) ? `<p class="text-[10px] text-slate-500 bg-slate-50/60 p-2 rounded-lg leading-relaxed">${escapeHtml(cleanSettlementNote(it.note || it.memo))}</p>` : ''}
-                            </div>
-                        `;
-                    }).join('');
-                }
-            }
+            renderSettlementTable(d);
+            if (settlementDueDates === null && !settlementDueLoading) loadSettlementDueDates();
 
             // 3. 정산 월 선택에 따른 거래내역 및 상단 요약 바 동기화
             let monthTx = allTx;
@@ -17194,7 +17209,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                 if (barFees) { barFees.style.width = '0%'; barFees.innerText = ''; }
                 if (barProfit) { barProfit.style.width = '0%'; barProfit.innerText = ''; }
                 if (pnlStructSummary) {
-                    pnlStructSummary.innerHTML = `<span class="text-slate-500 font-mono">원가 또는 수수료 데이터 미산출로 비용 구조를 계산할 수 없습니다.</span>`;
+                        pnlStructSummary.innerHTML = `<span class="text-slate-500 font-mono">원가·정책비용 또는 수수료 데이터 미산출로 비용 구조를 계산할 수 없습니다.</span>`;
                 }
             } else {
                 if (barCost) {
@@ -17216,9 +17231,9 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                 }
                 if (pnlStructSummary) {
                     if (isNegativeProfit) {
-                        pnlStructSummary.innerHTML = `원가 ${costRatio}% · 수수료 ${feeRatio}% · <strong class="text-rose-600 font-bold">기여이익 ${marginRatio}% (적자)</strong>`;
+                        pnlStructSummary.innerHTML = `원가·정책비용 ${costRatio}% · 수수료 ${feeRatio}% · <strong class="text-rose-600 font-bold">기여이익 ${marginRatio}% (적자)</strong>`;
                     } else {
-                        pnlStructSummary.innerHTML = `원가 ${costRatio}% · 수수료 ${feeRatio}% · <strong class="text-emerald-700 font-bold">기여이익 ${marginRatio}%</strong>`;
+                        pnlStructSummary.innerHTML = `원가·정책비용 ${costRatio}% · 수수료 ${feeRatio}% · <strong class="text-emerald-700 font-bold">기여이익 ${marginRatio}%</strong>`;
                     }
                 }
             }
@@ -17321,8 +17336,20 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                         { name: '플랜디에이 운영대행 수수료', code: '운영대행', cost: 0, fee: fb.agency || 0 },
                         { name: '플랜디에이 광고집행비 (마케팅)', code: '광고비', cost: 0, fee: fb.advertising || 0 },
                         { name: '쿠팡 입출고/재고 보상금 (정산차감)', code: '보상금', cost: 0, fee: fb.inventory_compensation || 0 },
-                        { name: '자사 상품 매출원가 (원가매칭분)', code: '매출원가', cost: activeData.cost || 0, fee: 0 }
+                        { name: '원가·정책비용 합계 (내역 중복 합산 금지)', code: '전체비용', cost: activeData.cost || 0, fee: 0 }
                     ];
+
+                    const expensePolicy = activeData.expense_policy || {};
+                    const expenseNames = {
+                        C10_디자인마케팅: '디자인·마케팅비', C11_인쇄판촉: '인쇄·판촉물비',
+                        C13_입고운반용차: '입고·운반 용차비', C14_C20_개미창고: '개미창고 물류비',
+                        C15_위탁판매지급: '청춘농장 위탁판매 지급액', C16_해외송금수수료: '해외송금수수료',
+                        C22_월비용: '월비용', 개미창고_밀크런_내수: '밀크런 (개미창고 비용에 포함)'
+                    };
+                    for (const [key, amount] of Object.entries(expensePolicy)) {
+                        if (key === 'C08_대행수수료' || amount == null || amount === 0) continue;
+                        feeItems.push({ name: (expenseNames[key] || key) + ' · 비용 내역', code: key.split('_')[0], cost: amount, fee: 0 });
+                    }
 
                     let rowsHtml = feeItems.map(item => `
                         <tr class="hover:bg-slate-50/80 transition">
@@ -17352,7 +17379,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                         `;
                     }
 
-                    if (activeData.food_sga_withdrawal_total && activeData.food_sga_withdrawal_total > 0) {
+                    if (!activeData.expense_policy && activeData.food_sga_withdrawal_total && activeData.food_sga_withdrawal_total > 0) {
                         rowsHtml += `
                             <tr class="hover:bg-slate-50/80 transition bg-rose-50/30">
                                 <td class="py-2.5 px-3 font-semibold text-rose-950 flex items-center gap-1.5">
@@ -17382,7 +17409,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
 
                     let totalItemCount = feeItems.length;
                     if (activeData.b2b_deposit_total > 0) totalItemCount++;
-                    if (activeData.food_sga_withdrawal_total > 0) totalItemCount++;
+                    if (!activeData.expense_policy && activeData.food_sga_withdrawal_total > 0) totalItemCount++;
                     if (chBadge) chBadge.innerText = totalItemCount + '개 정산·비용항목';
                     chDetailBody.innerHTML = rowsHtml;
                 } else {

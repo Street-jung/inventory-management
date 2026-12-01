@@ -13,7 +13,7 @@ import time
 import urllib.request
 import urllib.error
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 
 def mapping_log(diagnostic):
@@ -288,7 +288,14 @@ def backup(root, store, dry_run=False):
             uploaded += 1
             total_bytes += len(content)
         entries[relative] = entry
-    created = datetime.now(timezone.utc).isoformat()
+    created_at = datetime.now(timezone.utc)
+    try:  # the revision is a hash of the manifest: two backups must never share a created_at (the Windows clock ticks every ~15.6 ms)
+        last = datetime.fromisoformat((previous or {}).get('created_at'))
+        if last.tzinfo is not None and created_at <= last:
+            created_at = last + timedelta(microseconds=1)
+    except (TypeError, ValueError):
+        pass
+    created = created_at.isoformat()
     manifest = dict(schema_version=1, report_date=report_date,
                     dashboard_generated_at=dashboard['metadata'].get('generated_at'), created_at=created, files=entries)
     manifest['revision'] = digest(json.dumps(manifest, sort_keys=True).encode('utf-8'))
@@ -346,12 +353,20 @@ def restore_latest(root, store):
 
 
 def _approved_mapping_seed(files):
-    expected = {
-        'master_data/오키드상품정보.xlsx': ('28ab9778362c8fe15cd4dc4f877f48e4744035ef21ad16dbe36277655caa869c', 138381),
-        'web_dashboard/dashboard_data.json': ('bda98a5fa8c08cbff6f39701806d83802a4d3d67b1845abcb856c38b42785380', 1798866),
+    mapping = 'master_data/오키드상품정보.xlsx'
+    dashboard = 'web_dashboard/dashboard_data.json'
+    approved_mapping = {
+        ('28ab9778362c8fe15cd4dc4f877f48e4744035ef21ad16dbe36277655caa869c', 138381),
+        ('ad1e0e8601204a6e49a48857ca399f308441f2f54c752e006a203b210d6850f2', 139550),
+        ('9b0169ff9a20759d6bf36c63360a644df816ba9c993778d7c2f3812dfda77fec', 140884),
+        ('d9787e046e779f69ae4d0f5432570d4703011d43cdc217d49ed5740e1d270eac', 141444),
+        ('9a1c873589749afb9a49fb4d606dde945fbf1c4a0faa89aff77c1eeca949432e', 142432),
+        ('0b04bf01614750c4ceb16f0b08a26b31adab999fc9cf9464a3a6cbffb97fe3f4', 142474),
     }
-    return set(files) == set(expected) and all(isinstance(files[k], dict) and
-        (files[k].get('sha256'), files[k].get('size')) == value for k, value in expected.items())
+    return (set(files) == {mapping, dashboard} and all(isinstance(files[key], dict) for key in (mapping, dashboard))
+            and (files[mapping].get('sha256'), files[mapping].get('size')) in approved_mapping
+            and (files[dashboard].get('sha256'), files[dashboard].get('size')) ==
+            ('bda98a5fa8c08cbff6f39701806d83802a4d3d67b1845abcb856c38b42785380', 1798866))
 
 
 def _validate_seed_mapping(content):
@@ -360,7 +375,7 @@ def _validate_seed_mapping(content):
         candidate = Path(folder) / 'mapping.xlsx'
         candidate.write_bytes(content)
         allowed = inventory_allowlist(candidate)
-        if (len(allowed['gaemi']), len(allowed['coupang'])) != (28, 39):
+        if (len(allowed['gaemi']), len(allowed['coupang'])) not in ((28, 39), (28, 41)):
             raise ValueError('Seed mapping key mismatch')
 
 
