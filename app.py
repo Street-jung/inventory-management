@@ -1279,6 +1279,10 @@ def export_management_csv(dataset):
     if key not in data.get(area, {}):
         return jsonify(error='세부 데이터가 없습니다. 최신 exporter로 JSON을 재생성하세요.'), 409
     rows = data[area][key]
+    if dataset == 'sales':
+        month = request.args.get('month', '')
+        if re.fullmatch(r'\d{4}-\d{2}', month):
+            rows = data[area].get('products_by_month', {}).get(month, {}).get('transactions', rows)
     if dataset == 'unmatched':
         columns = ['option_id', 'product_name', 'option_name', 'category', 'revenue', 'quantity', 'product_code', 'reason', 'source']
         rows = [dict(zip(columns, row)) for row in rows]
@@ -5068,7 +5072,7 @@ HTML_TEMPLATE = r"""
                             <span id="salesTopProductsTitle" class="font-bold text-xs text-slate-900">TOP 10 베스트셀러 상품</span>
                             <span class="px-1.5 py-0.2 rounded text-[11px] font-bold bg-indigo-50 text-indigo-700">매출순</span>
                         </div>
-                        <span class="text-[10px] text-slate-400">당월 누적</span>
+                        <span id="salesTopProductsPeriod" class="text-[10px] text-slate-400">당월 누적</span>
                     </div>
                     <div id="salesTopProductsContainer" class="space-y-2">
                         <!-- TOP 10 -->
@@ -13118,7 +13122,9 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
 
         async function exportSalesCsv() {
             try {
-                const res = await (adminToken ? adminFetch('/api/export/sales') : fetch('/api/export/sales'));
+                const month = typeof renderSalesTab === 'function' ? (renderSalesTab._trendMonth || '') : '';
+                const url = '/api/export/sales' + (/^\d{4}-\d{2}$/.test(month) ? '?month=' + encodeURIComponent(month) : '');
+                const res = await (adminToken ? adminFetch(url) : fetch(url));
                 if (res.ok) {
                     const blobUrl = URL.createObjectURL(await res.blob());
                     const link = document.createElement('a');
@@ -13134,7 +13140,9 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
 
         function exportSalesCsvFallback() {
             const sp = (currentDashboardData && currentDashboardData.sales_profit) || {};
-            const transactions = Array.isArray(sp.transactions) ? sp.transactions : [];
+            const month = typeof renderSalesTab === 'function' ? (renderSalesTab._trendMonth || '') : '';
+            const selected = (sp.products_by_month || {})[month] || sp;
+            const transactions = Array.isArray(selected.transactions) ? selected.transactions : [];
             const headers = ['상품코드', '상품명', '채널', '판매수량', '매출액(원)', '매출원가(원)', '추정수수료(원)', '기여이익(원)', '원래 상품명', '옵션코드'];
             const rows = [];
             if (transactions.length > 0) {
@@ -13152,7 +13160,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                     rows.push([m.seller_code, m.seller_name, '통합', m.master_7d_total_out || 0, 0, m.cost_price || 0, 0, 0, m.seller_name, '']);
                 });
             }
-            const dateStr = new Date().toISOString().slice(0, 10);
+            const dateStr = /^\d{4}-\d{2}$/.test(month) ? month : new Date().toISOString().slice(0, 10);
             exportCsvBlob(`일일_상품매출_${dateStr}.csv`, headers, rows);
             notifyUser('매출 CSV 파일을 성공적으로 내보냈습니다.', 'success');
         }
@@ -14867,7 +14875,9 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             const channel = document.getElementById('s5ProductChannel')?.value || 'all';
             const sort = document.getElementById('s5ProductSort')?.value || 'revenue';
             const rows = new Map();
-            ((s5SalesData.sales_profit || {}).transactions || []).forEach(t => {
+            const s5Sp = s5SalesData.sales_profit || {};
+            const s5Month = ((s5Sp.products_by_month || {})[typeof renderSalesTab === 'function' ? renderSalesTab._trendMonth : null] || {}).transactions;
+            (Array.isArray(s5Month) ? s5Month : (s5Sp.transactions || [])).forEach(t => {
                 const ch = t.channel || '';
                 if (channel !== 'all' && !(channel === 'coupang' ? ['coupang', 'coupang_growth', 'rocket_growth'].includes(ch) : ch === channel)) return;
                 const code = String(t.product_code || t.item_id || '').trim();
@@ -16064,7 +16074,11 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
 
             // 5. TOP 10 상품 매출 랭킹 (top_products)
             const topWrap = document.getElementById('salesTopProductsContainer');
-            let rawTop = d.top_products || sp.top_products || [];
+            const selectedProducts = (sp.products_by_month || {})[salesTrendMonthSelected] || sp;
+            const topPeriodEl = document.getElementById('salesTopProductsPeriod');
+            if (topPeriodEl) topPeriodEl.innerText = showingPastTrend && (sp.products_by_month || {})[salesTrendMonthSelected]
+                ? `${Number(String(salesTrendMonthSelected).slice(5))}월 전체` : '당월 누적';
+            let rawTop = selectedProducts.top_products || d.top_products || sp.top_products || [];
             let topProducts = [];
             if (Array.isArray(rawTop)) {
                 topProducts = rawTop;
@@ -16150,8 +16164,8 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             }
 
             let detailRows = [];
-            const txList = (sp && Array.isArray(sp.transactions) && sp.transactions.length > 0)
-                ? sp.transactions
+            const txList = (Array.isArray(selectedProducts.transactions) && selectedProducts.transactions.length > 0)
+                ? selectedProducts.transactions
                 : [];
 
             if (txList.length > 0) {
@@ -16246,7 +16260,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             if (currentSalesChannelFilter === 'coupang_growth') {
                 detailRows = detailRows.filter(r => r.rawChannel === 'coupang_growth' || r.channel.includes('그로스') || r.channel.includes('쿠팡'));
             } else if (currentSalesChannelFilter === 'smartstore' || currentSalesChannelFilter === 'cafe24') {
-                if (mcSales && Array.isArray(mcSales.rows)) {
+                if (!showingPastTrend && mcSales && Array.isArray(mcSales.rows)) {
                     const mcMap = {};
                     const chLabel = currentSalesChannelFilter === 'cafe24' ? '자사몰(카페24)' : '스마트스토어';
                     mcSales.rows.forEach(r => {
@@ -16426,7 +16440,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
 
                     const costCellText = sumCost !== null ? fmtWon(sumCost) : '<span class="text-slate-400">미산출</span>';
                     const feesCellText = sumFees !== null ? fmtWon(sumFees) : '<span class="text-slate-400">미산출</span>';
-                    const activeSummary = (currentSalesChannelFilter === 'all' ? sp.monthly : (sp.channels && sp.channels[currentSalesChannelFilter])) || {};
+                    const activeSummary = showingPastTrend ? {} : (currentSalesChannelFilter === 'all' ? sp.monthly : (sp.channels && sp.channels[currentSalesChannelFilter])) || {};
                     const tfootProfitA = formatContributionProfitA(
                         sumProfit !== null ? sumProfit : activeSummary.contribution_profit,
                         activeSummary.matched_contribution_profit,
