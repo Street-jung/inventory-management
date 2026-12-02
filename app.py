@@ -4445,6 +4445,39 @@ def save_settlement_due_date():
         return jsonify(success=False, code='SETTLEMENT_DUE_SAVE_FAILED'), 503
 
 
+@app.route('/api/settlement-bundle-confirmations', methods=['GET'])
+def settlement_bundle_confirmations():
+    try:
+        result = _call_gas_bridge('settlement_bundle_load', retries=0)
+        if not result.get('success') or not isinstance(result.get('confirmations'), dict):
+            return jsonify(success=False, code='SETTLEMENT_BUNDLE_LOAD_FAILED'), 503
+        return jsonify(success=True, confirmations=result['confirmations'])
+    except Exception:
+        return jsonify(success=False, code='SETTLEMENT_BUNDLE_LOAD_FAILED'), 503
+
+
+@app.route('/api/admin/settlement-bundle-confirmation', methods=['POST'])
+@require_admin
+def save_settlement_bundle_confirmation():
+    body = request.get_json(silent=True) or {}
+    group_id = body.get('group_id')
+    transaction_id = body.get('transaction_id')
+    confirmed = body.get('confirmed')
+    if (not isinstance(group_id, str) or not re.fullmatch(r'[0-9a-f]{24}', group_id)
+            or not isinstance(transaction_id, str) or not re.fullmatch(r'[0-9a-f]{24}', transaction_id)
+            or not isinstance(confirmed, bool)):
+        return jsonify(success=False, code='SETTLEMENT_BUNDLE_INVALID'), 400
+    try:
+        result = _call_gas_bridge('settlement_bundle_save',
+                                  payload={'group_id': group_id, 'transaction_id': transaction_id,
+                                           'confirmed': confirmed}, retries=0)
+        if not result.get('success') or not isinstance(result.get('confirmations'), dict):
+            return jsonify(success=False, code='SETTLEMENT_BUNDLE_SAVE_FAILED'), 503
+        return jsonify(success=True, confirmations=result['confirmations'])
+    except Exception:
+        return jsonify(success=False, code='SETTLEMENT_BUNDLE_SAVE_FAILED'), 503
+
+
 @app.route("/api/admin/drive/sync-now", methods=["POST"])
 @require_admin
 def admin_drive_sync_now():
@@ -16440,6 +16473,30 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
 
         let settlementDueDates = null;
         let settlementDueLoading = false;
+        let settlementBundleConfirmations;
+        let settlementBundleLoading = false;
+        async function loadSettlementBundleConfirmations() {
+            settlementBundleLoading = true;
+            try {
+                const response = await fetch('/api/settlement-bundle-confirmations', { cache: 'no-store' });
+                const result = await response.json();
+                if (!response.ok || !result.success) throw new Error('묶음 확정 불러오기 실패');
+                settlementBundleConfirmations = result.confirmations || {};
+            } catch (error) { settlementBundleConfirmations = null; }
+            finally { settlementBundleLoading = false; if (currentDashboardData) renderSettlementTable(currentDashboardData); }
+        }
+        async function saveSettlementBundleConfirmation(groupId, transactionId, confirmed) {
+            try {
+                const response = await adminFetch('/api/admin/settlement-bundle-confirmation', {
+                    method: 'POST', body: JSON.stringify({ group_id: groupId, transaction_id: transactionId, confirmed })
+                });
+                const result = await response.json();
+                if (!response.ok || !result.success) throw new Error('묶음 확정 저장 실패');
+                settlementBundleConfirmations = result.confirmations;
+                renderSettlementTable(currentDashboardData);
+                notifyUser(confirmed ? '묶음 정산을 Drive에 확정했습니다.' : '묶음 정산 확정을 취소했습니다.', 'success');
+            } catch (error) { notifyUser('묶음 정산 변경을 저장하지 못했습니다.', 'error'); }
+        }
         async function loadSettlementDueDates() {
             settlementDueLoading = true;
             try {
@@ -16475,8 +16532,10 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             const settlements = d.settlements || {};
             const dueNotice = settlements.settlement_due_status === 'SETTLEMENT_DUE_UNCONNECTED' ? '약정일 미연결' :
                 settlements.settlement_due_status === 'SETTLEMENT_DUE_STALE' ? '약정일 이전 사본 사용' : '';
+            const bundleNotice = settlements.settlement_bundle_status === 'SETTLEMENT_BUNDLE_UNCONNECTED' ? '묶음 확정 미연결' :
+                settlements.settlement_bundle_status === 'SETTLEMENT_BUNDLE_STALE' ? '묶음 확정 이전 사본 사용' : '';
             const reviewCount = settlements.invoice_unclassified_count || 0;
-            const notice = `<p class="px-2 py-1 text-xs text-amber-800">${dueNotice}${dueNotice && reviewCount ? ' · ' : ''}${reviewCount ? `미분류 계산서 ${reviewCount}건 확인필요` : ''}</p>`;
+            const notice = `<p class="px-2 py-1 text-xs text-amber-800">${[dueNotice, bundleNotice, reviewCount ? `미분류 계산서 ${reviewCount}건 확인필요` : ''].filter(Boolean).join(' · ')}</p>`;
             if (currentCashflowMonth !== 'all') rows = rows.filter(row => String(row.issue_date || '').startsWith(currentCashflowMonth));
             if (badge) badge.innerText = rows.length + '건';
             if (!rows.length) { box.innerHTML = notice + '<p class="py-6 text-center text-xs text-slate-500">해당 월 계산서가 없습니다.</p>'; return; }
@@ -16486,17 +16545,24 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                 <th class="p-2">하나은행 거래일·금액 / 상계·정산금 차감</th><th class="p-2 text-right">남은 금액</th><th class="p-2">약정 지급 예정일</th><th class="p-2">상태</th>
                 </tr></thead><tbody>${rows.map(row => {
                     const due = (settlementDueDates && settlementDueDates[row.invoice_id]) || row.due_date || '';
-                    const status = row.status === '확인필요' ? '확인필요' : row.payout_deducted_amount > 0 ? '정산완료(정산금 차감)' : row.outstanding_amount <= 0 ? '정산완료' : row.paid_amount > 0 ? '일부' :
+                    const bundle = row.bundle_recommendation;
+                    const bundleConfirmed = bundle && (settlementBundleConfirmations === null || settlementBundleConfirmations === undefined ?
+                        !!row.bundle_confirmed : settlementBundleConfirmations[bundle.group_id] === bundle.transaction_id);
+                    const outstanding = bundle && !bundleConfirmed ? row.bundle_original_outstanding : bundleConfirmed ? 0 : row.outstanding_amount;
+                    const status = row.status === '확인필요' ? '확인필요' : row.payout_deducted_amount > 0 ? '정산완료(정산금 차감)' : bundleConfirmed ? '정산완료' : outstanding <= 0 ? '정산완료' : row.paid_amount > 0 && !row.bundle_confirmed ? '일부' :
                         (due && asOf && due < asOf ? '미정산-기한 지남' : '미정산-기한 전');
                     const warn = status !== '정산완료' && status !== '정산완료(정산금 차감)';
                     const bankMatches = (row.matches || []).map(tx => `${escapeHtml(tx.transaction_date)} · ${fmtWon(tx.amount)}`).join('<br>');
-                    const matches = [bankMatches, row.offset_amount > 0 ? `계산서 상계 · ${fmtWon(row.offset_amount)}` : '', row.payout_deducted_amount > 0 ? `정산금 차감 · ${fmtWon(row.payout_deducted_amount)}` : ''].filter(Boolean).join('<br>') || '대조 거래 없음';
+                    const bundleText = bundle ? `${bundleConfirmed ? '묶음 확정' : '묶음 추천'} · ${escapeHtml(bundle.transaction_datetime || bundle.transaction_date)} · ${fmtWon(bundle.withdrawal_amount)}<br>계산서 합계 ${fmtWon(bundle.invoice_total)} · 정산서 묶음 차액 ${fmtWon(bundle.bundle_difference)}` : '';
+                    const bundleButton = bundle && isAdminMode && row.invoice_id === bundle.invoice_ids[0] ?
+                        `<button type="button" class="ml-1 text-indigo-700 font-bold" onclick="saveSettlementBundleConfirmation('${escapeHtml(bundle.group_id)}','${escapeHtml(bundle.transaction_id)}',${bundleConfirmed ? 'false' : 'true'})">${bundleConfirmed ? '확정 취소' : '수동 확정'}</button>` : '';
+                    const matches = [bankMatches, row.offset_amount > 0 ? `계산서 상계 · ${fmtWon(row.offset_amount)}` : '', row.payout_deducted_amount > 0 ? `정산금 차감 · ${fmtWon(row.payout_deducted_amount)}` : '', bundleText + bundleButton].filter(Boolean).join('<br>') || '대조 거래 없음';
                     const editor = isAdminMode ? `<input type="date" data-settlement-due="${escapeHtml(row.invoice_id)}" value="${escapeHtml(due)}" class="border rounded p-1 text-xs"><button type="button" onclick="saveSettlementDueDate('${escapeHtml(row.invoice_id)}')" class="ml-1 text-indigo-700 font-bold">저장</button>` : escapeHtml(due || '-');
                     return `<tr class="border-t ${warn ? 'bg-rose-50' : 'bg-white'}">
                         <td class="p-2">${escapeHtml(row.invoice_type)}<br>${escapeHtml(row.issue_date)}</td>
                         <td class="p-2 font-medium">${escapeHtml(row.customer)}<br><span class="font-mono text-slate-500">${escapeHtml(row.invoice_id)}</span></td>
                         <td class="p-2 text-right font-mono">${fmtWon(row.total_amount)}</td><td class="p-2">${matches}</td>
-                        <td class="p-2 text-right font-mono ${warn ? 'font-bold text-rose-700' : ''}">${fmtWon(row.outstanding_amount)}</td>
+                        <td class="p-2 text-right font-mono ${warn ? 'font-bold text-rose-700' : ''}">${fmtWon(outstanding)}</td>
                         <td class="p-2">${editor}</td><td class="p-2 font-bold ${warn ? 'text-rose-700' : 'text-emerald-700'}">${status}</td>
                     </tr>`;
                 }).join('')}</tbody></table>`;
@@ -16562,6 +16628,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
 
             renderSettlementTable(d);
             if (settlementDueDates === null && !settlementDueLoading) loadSettlementDueDates();
+            if (settlementBundleConfirmations === undefined && !settlementBundleLoading) loadSettlementBundleConfirmations();
 
             // 3. 정산 월 선택에 따른 거래내역 및 상단 요약 바 동기화
             let monthTx = allTx;
