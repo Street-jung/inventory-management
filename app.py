@@ -17440,6 +17440,9 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                 if (currentPnlMonth === 'all' && isUncombinedPnlMc) {
                     revTitleEl.innerText = '쿠팡 누적매출';
                     revDescEl.innerText = `${periodStr} 쿠팡 기준 (미확정월 잠정 · 타채널 별도)`;
+                } else if (currentPnlMonth === 'all' && sortedSeries.some(m => m.provisional || m.data_status === 'partial' || (m.close_status && m.close_status !== 'confirmed'))) {
+                    revTitleEl.innerText = '누적 매출액';
+                    revDescEl.innerText = `${periodStr} 합계 · 결산 확정 전 월 포함 (VAT포함)`;
                 } else if (isProvisional && isCouponDeducted) {
                     revTitleEl.innerText = '잠정매출액 (쿠폰 차감)';
                     revDescEl.innerText = '쿠팡 원자료·정산서 기준 잠정';
@@ -17750,7 +17753,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                     let rowsHtml = sortedSeries.map(m => {
                         const isNeg = (m.profit || 0) < 0;
                         const mMargin = (m.revenue != null && m.revenue > 0 && m.profit != null) ? ((m.profit / m.revenue) * 100).toFixed(1) + '%' : '-';
-                        const mTag = (m.provisional || m.data_status === 'partial') ? '(임시집계)' : (m.has_data === false ? '(자료없음)' : '(정산확정)');
+                        const mTag = (m.provisional || m.data_status === 'partial') ? '(임시집계)' : (m.has_data === false ? '(자료없음)' : ((m.close_status && m.close_status !== 'confirmed') ? '(잠정)' : '(정산확정)'));
                         return `
                             <tr class="hover:bg-slate-50/80 transition">
                                 <td class="py-2.5 px-3 font-semibold text-slate-800">${m.month} 실적 ${mTag}</td>
