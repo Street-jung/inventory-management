@@ -6000,7 +6000,7 @@ HTML_TEMPLATE = r"""
                     <div class="flex flex-wrap gap-2 items-center justify-between pb-3 border-b border-slate-100">
                         <div class="flex flex-wrap items-center gap-2">
                             <span class="font-bold text-xs text-slate-900">월별 매출 & 기여이익 비교 추이</span>
-                            <span class="text-[10px] text-slate-400 font-mono whitespace-nowrap">9월 ~ 11월</span>
+                            <span id="pnlTrendRange" class="text-[10px] text-slate-400 font-mono whitespace-nowrap"></span>
                         </div>
                         <div class="flex items-center gap-2 text-[10px] font-mono">
                             <span class="flex items-center gap-1 whitespace-nowrap"><span class="w-2.5 h-2.5 rounded-xs bg-indigo-600"></span>매출</span>
@@ -17187,6 +17187,8 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             const minMonth = sortedSeries[0]?.month || '';
             const maxMonth = sortedSeries[sortedSeries.length - 1]?.month || '';
             const periodStr = (minMonth && maxMonth && minMonth !== maxMonth) ? `${minMonth} ~ ${maxMonth}` : (maxMonth || '전체');
+            const trendRangeEl = document.getElementById('pnlTrendRange');
+            if (trendRangeEl) trendRangeEl.innerText = minMonth ? [...new Set([minMonth, maxMonth])].map(m => `${Number(m.slice(5))}월`).join(' ~ ') : '';
 
             // 2. 누적 금액 산출 및 미산출/확정 월 분리
             const closeGapMonths = sortedSeries.filter(m => !!m.close_error_code);
@@ -17436,10 +17438,15 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             const revDescEl = document.getElementById('pnlRevenueDesc');
             const revEl = document.getElementById('pnlRevenue');
             if (revEl) revEl.innerText = rev != null ? fmtWon(rev) : '산출 불가';
+            const isUnconfirmedClose = !!activeData.close_status && activeData.close_status !== 'confirmed';
+            const isCouponDeducted = String(activeData.message || '').includes('판매자쿠폰 차감');
             if (revTitleEl && revDescEl) {
                 if (currentPnlMonth === 'all' && isUncombinedPnlMc) {
                     revTitleEl.innerText = '쿠팡 누적매출';
                     revDescEl.innerText = `${periodStr} 쿠팡 기준 (미확정월 잠정 · 타채널 별도)`;
+                } else if (isProvisional && isCouponDeducted) {
+                    revTitleEl.innerText = '잠정매출액 (쿠폰 차감)';
+                    revDescEl.innerText = '쿠팡 원자료·정산서 기준 잠정';
                 } else if (isProvisional && isUncombinedPnlMc && (!mcPnlMonth || activeData.month === mcPnlMonth)) {
                     revTitleEl.innerText = '쿠팡 잠정매출 (쿠폰 전)';
                     revDescEl.innerText = '쿠팡 판매분석 기준 · 타채널 하단 별도';
@@ -17448,7 +17455,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                     revDescEl.innerText = '판매분석 임시집계 기준';
                 } else {
                     revTitleEl.innerText = '순매출액';
-                    revDescEl.innerText = '정산 확정 순매출 (VAT포함)';
+                    revDescEl.innerText = isUnconfirmedClose ? '쿠폰 차감 순매출 · 결산 확정 전 (VAT포함)' : '정산 확정 순매출 (VAT포함)';
                 }
             }
 
@@ -17866,7 +17873,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
 
                     rowsHtml += `
                         <tr class="bg-slate-100/90 font-bold border-t-2 border-slate-300">
-                            <td class="py-3 px-3 text-slate-900">${currentPnlMonth} 합계 (정산 확정 실적)</td>
+                            <td class="py-3 px-3 text-slate-900">${currentPnlMonth} 합계 (${isProvisional || isUnconfirmedClose ? '잠정 집계' : '정산 확정 실적'})</td>
                             <td class="py-3 px-2 text-center text-slate-600 font-mono text-[11px]">${activeData.row_count || 1}개 품목</td>
                             <td class="py-3 px-2.5 text-right text-slate-900 font-mono">${fmtWon(rev || 0)}</td>
                             <td class="py-3 px-2.5 text-right text-rose-700 font-mono">${cost != null ? fmtWon(cost) : '미산출'}</td>
