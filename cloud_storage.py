@@ -362,6 +362,7 @@ def _approved_mapping_seed(files):
         ('d9787e046e779f69ae4d0f5432570d4703011d43cdc217d49ed5740e1d270eac', 141444),
         ('9a1c873589749afb9a49fb4d606dde945fbf1c4a0faa89aff77c1eeca949432e', 142432),
         ('0b04bf01614750c4ceb16f0b08a26b31adab999fc9cf9464a3a6cbffb97fe3f4', 142474),
+        ('100f8fcf2bba3c11e511cd0a77ebc4651b7cd2fa4d6ba765eb1db84f8664be90', 142577),
     }
     return (set(files) == {mapping, dashboard} and all(isinstance(files[key], dict) for key in (mapping, dashboard))
             and (files[mapping].get('sha256'), files[mapping].get('size')) in approved_mapping
@@ -375,7 +376,7 @@ def _validate_seed_mapping(content):
         candidate = Path(folder) / 'mapping.xlsx'
         candidate.write_bytes(content)
         allowed = inventory_allowlist(candidate)
-        if (len(allowed['gaemi']), len(allowed['coupang'])) not in ((28, 39), (28, 41)):
+        if (len(allowed['gaemi']), len(allowed['coupang'])) not in ((28, 39), (28, 41), (29, 50)):
             raise ValueError('Seed mapping key mismatch')
 
 
