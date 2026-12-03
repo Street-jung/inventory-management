@@ -20,6 +20,11 @@
 
 const DB_FOLDER_NAME = "일쩜오도_재고현황_DB";
 const DB_FILE_NAME = "iljeomodo_inventory_db.json";
+const SETTLEMENT_DUE_FILE_NAME = "iljeomodo_settlement_due_dates.json";
+const SETTLEMENT_BUNDLE_FILE_NAME = "iljeomodo_settlement_bundle_confirmations.json";
+const PNL_CLOSE_PREFIX = "iljeomodo_pnl_close_";
+const PNL_CLOSE_MAX_REQUEST = 4 * 1024 * 1024;
+const PNL_CLOSE_MAX_XLSX = 2 * 1024 * 1024;
 
 // ⚠️ Render 환경변수 GOOGLE_APPS_SCRIPT_TOKEN 과 반드시 동일하게 맞춰주세요!
 const API_TOKEN = "iljeomodo-drive-secret-token";
@@ -34,6 +39,7 @@ function doGet(e) {
 
 function doPost(e) {
   var lock = LockService.getScriptLock();
+  var startedAt = Date.now();
   try {
     lock.waitLock(15000);
 
@@ -48,6 +54,17 @@ function doPost(e) {
     var action = body.action || "ping";
     if (action.indexOf('backup_') === 0) {
       return jsonResponse(handleFileBackup(action, body.payload || {}));
+    }
+    if (action === "settlement_due_load" || action === "settlement_due_save") {
+      return jsonResponse(handleSettlementDue(action, body.payload || {}));
+    }
+    if (action === "settlement_bundle_load" || action === "settlement_bundle_save") {
+      return jsonResponse(handleSettlementBundle(action, body.payload || {}));
+    }
+    if (action === 'pnl_close_load' || action === 'pnl_close_append' ||
+        action === 'pnl_close_overview' || action === 'pnl_close_get') {
+      if (rawBody.length > PNL_CLOSE_MAX_REQUEST) return jsonResponse({success:false,error:'archive_request_too_large'});
+      return jsonResponse(handlePnlClose(action, body.payload || {}, startedAt));
     }
     if (action === "ping") {
       return jsonResponse({
@@ -128,6 +145,168 @@ function doPost(e) {
       lock.releaseLock();
     } catch (ignore) {}
   }
+}
+
+function handleSettlementDue(action, payload) {
+  var folder = findOrCreateFolder();
+  var files = folder.getFilesByName(SETTLEMENT_DUE_FILE_NAME);
+  var file = files.hasNext() ? files.next() : null;
+  var dates = file ? JSON.parse(file.getBlob().getDataAsString('UTF-8')) : {};
+  if (!dates || typeof dates !== 'object' || Array.isArray(dates)) throw new Error('Invalid settlement due document');
+  if (action === 'settlement_due_load') return { success: true, dates: dates };
+  var id = String(payload.invoice_id || '').trim();
+  var due = String(payload.due_date || '').trim();
+  if (!/^[0-9A-Za-z-]{8,64}$/.test(id) || (due && !/^\d{4}-\d{2}-\d{2}$/.test(due))) {
+    return { success: false, error: 'Invalid invoice ID or due date' };
+  }
+  if (due) dates[id] = due; else delete dates[id];
+  var content = JSON.stringify(dates);
+  if (file) file.setContent(content);
+  else folder.createFile(Utilities.newBlob(content, 'application/json', SETTLEMENT_DUE_FILE_NAME));
+  return { success: true, dates: dates };
+}
+
+function handleSettlementBundle(action, payload) {
+  var folder = findOrCreateFolder();
+  var files = folder.getFilesByName(SETTLEMENT_BUNDLE_FILE_NAME);
+  var file = files.hasNext() ? files.next() : null;
+  var confirmations = file ? JSON.parse(file.getBlob().getDataAsString('UTF-8')) : {};
+  if (!confirmations || typeof confirmations !== 'object' || Array.isArray(confirmations)) throw new Error('Invalid settlement bundle document');
+  if (action === 'settlement_bundle_load') return { success: true, confirmations: confirmations };
+  var groupId = String(payload.group_id || '').trim();
+  var transactionId = String(payload.transaction_id || '').trim();
+  if (!/^[0-9a-f]{24}$/.test(groupId) || !/^[0-9a-f]{24}$/.test(transactionId) || typeof payload.confirmed !== 'boolean') {
+    return { success: false, error: 'Invalid settlement bundle confirmation' };
+  }
+  if (payload.confirmed) confirmations[groupId] = transactionId;
+  else delete confirmations[groupId];
+  var content = JSON.stringify(confirmations);
+  if (file) file.setContent(content);
+  else folder.createFile(Utilities.newBlob(content, 'application/json', SETTLEMENT_BUNDLE_FILE_NAME));
+  return { success: true, confirmations: confirmations };
+}
+
+function handlePnlClose(action, payload, startedAt) {
+  if (action === 'pnl_close_overview') {
+    var months = payload.months;
+    if (!Array.isArray(months) || months.length > 48 || new Set(months).size !== months.length ||
+        months.some(function(m) { return typeof m !== 'string' || !/^\d{4}-(0[1-9]|1[0-2])$/.test(m); }))
+      return {success:false,error:'invalid_months'};
+    var overview = {};
+    months.forEach(function(m) { overview[m] = []; });
+    var all = findOrCreateFolder().getFiles();
+    while (all.hasNext()) {
+      var candidate = all.next();
+      var match = /^iljeomodo_pnl_close_(\d{4}-\d{2})_([0-9A-Za-z_.+]+)\.json$/.exec(candidate.getName());
+      if (!match || !Object.prototype.hasOwnProperty.call(overview, match[1])) continue;
+      var stored = JSON.parse(candidate.getBlob().getDataAsString('UTF-8'));
+      overview[match[1]].push({view_json: stored.view_json,
+        view_sha256: stored.view_sha256, event_sha256: stored.event_sha256});
+    }
+    months.forEach(function(m) { overview[m].sort(function(a,b) {
+      return JSON.parse(a.view_json).id.localeCompare(JSON.parse(b.view_json).id);
+    }); });
+    return {success:true,records:overview};
+  }
+  var bodyJson = action === 'pnl_close_append' ? payload.body_json : null;
+  var event = bodyJson && typeof bodyJson === 'string' ? JSON.parse(bodyJson) : null;
+  var month = action === 'pnl_close_load' ? payload.month : event && event.month;
+  if (action === 'pnl_close_get') month = payload.month;
+  if (typeof month !== 'string' || !/^\d{4}-(0[1-9]|1[0-2])$/.test(month))
+    return {success:false,error:'invalid_month'};
+  var folder = findOrCreateFolder();
+  if (action === 'pnl_close_get') {
+    var id = String(payload.id || '');
+    if (!/^[0-9A-Za-z_.+]{20,90}$/.test(id)) return {success:false,error:'invalid_id'};
+    var one = folder.getFilesByName(PNL_CLOSE_PREFIX + month + '_' + id + '.json');
+    if (!one.hasNext()) return {success:false,error:'archive_missing'};
+    var found = one.next();
+    if (one.hasNext()) return {success:false,error:'archive_conflict'};
+    return {success:true,record:JSON.parse(found.getBlob().getDataAsString('UTF-8'))};
+  }
+  var files = folder.getFiles();
+  var names = [];
+  var prefix = PNL_CLOSE_PREFIX + month + '_';
+  while (files.hasNext()) {
+    var file = files.next();
+    if (file.getName().indexOf(prefix) === 0 && /\.json$/.test(file.getName())) names.push(file);
+  }
+  names.sort(function(a,b) { return a.getName().localeCompare(b.getName()); });
+  var records = names.map(function(file) { return JSON.parse(file.getBlob().getDataAsString('UTF-8')); });
+  if (action === 'pnl_close_load') return {success:true,records:records};
+  var head = records.length ? JSON.parse(records[records.length - 1].body_json).id : null;
+  if (typeof payload.view_json !== 'string' ||
+      !/^[0-9a-f]{64}$/.test(String(payload.view_sha256 || '')) ||
+      !/^[0-9a-f]{64}$/.test(String(payload.event_sha256 || '')) ||
+      genPnlHash(bodyJson) !== payload.event_sha256 ||
+      genPnlHash(payload.view_json) !== payload.view_sha256 ||
+      event.view_sha256 !== payload.view_sha256 ||
+      pnlCloseStripFields(bodyJson, {xlsx_base64:true, view_sha256:true}) !== payload.view_json)
+    return {success:false,error:'archive_hash_mismatch'};
+  if (payload.expected_head !== head || !event || event.previous_id !== head ||
+      !/^[0-9A-Za-z_.+]{20,90}$/.test(String(event.id || '')) ||
+      (event.kind !== 'confirm' && event.kind !== 'release'))
+    return {success:false,error:'archive_conflict'};
+  if (event.kind === 'confirm') {
+    if (typeof event.xlsx_base64 !== 'string' || event.xlsx_base64.length > Math.ceil(PNL_CLOSE_MAX_XLSX / 3) * 4 + 4)
+      return {success:false,error:'archive_xlsx_too_large'};
+    var bytes = Utilities.base64Decode(event.xlsx_base64);
+    if (bytes.length > PNL_CLOSE_MAX_XLSX || genPnlHash(bytes) !== event.xlsx_sha256)
+      return {success:false,error:'archive_xlsx_invalid'};
+  } else if (typeof event.reason !== 'string' || !event.reason.trim() || event.reason.length > 500) {
+    return {success:false,error:'release_invalid'};
+  }
+  var name = prefix + event.id + '.json';
+  if (folder.getFilesByName(name).hasNext()) return {success:false,error:'archive_conflict'};
+  // Persist Python's exact hash-input strings. JSON.stringify only wraps strings;
+  // it never reserializes their numeric tokens (e.g. 26391150.0).
+  var content = JSON.stringify({body_json:bodyJson, view_json:payload.view_json,
+    view_sha256:payload.view_sha256, event_sha256:payload.event_sha256});
+  if (Utilities.newBlob(content).getBytes().length > PNL_CLOSE_MAX_REQUEST)
+    return {success:false,error:'archive_request_too_large'};
+  if (Date.now() - startedAt > 20000)
+    return {success:false,error:'archive_execution_budget_exceeded'};
+  // One immutable file is the commit boundary: no record/XLSX split and no overwrite.
+  folder.createFile(Utilities.newBlob(content, 'application/json', name));
+  return {success:true,id:event.id};
+}
+
+function pnlCloseStripFields(raw, drop) {
+  if (typeof raw !== 'string' || raw.charAt(0) !== '{' || raw.charAt(raw.length - 1) !== '}') return null;
+  var parts = [], start = 1, depth = 1, quoted = false, escaped = false;
+  for (var i = 1; i < raw.length - 1; i++) {
+    var c = raw.charAt(i);
+    if (quoted) {
+      if (escaped) escaped = false;
+      else if (c === '\\') escaped = true;
+      else if (c === '"') quoted = false;
+    } else if (c === '"') quoted = true;
+    else if (c === '{' || c === '[') depth++;
+    else if (c === '}' || c === ']') depth--;
+    else if (c === ',' && depth === 1) { parts.push(raw.slice(start, i)); start = i + 1; }
+    if (depth < 1) return null;
+  }
+  if (quoted || depth !== 1) return null;
+  parts.push(raw.slice(start, raw.length - 1));
+  var seen = {}, kept = [];
+  for (var j = 0; j < parts.length; j++) {
+    var match = /^\s*("(?:\\.|[^"\\])*")\s*:/.exec(parts[j]);
+    if (!match) return null;
+    var key = JSON.parse(match[1]);
+    if (Object.prototype.hasOwnProperty.call(seen, key)) return null;
+    seen[key] = true;
+    if (!drop[key]) kept.push(parts[j]);
+  }
+  return '{' + kept.join(',') + '}';
+}
+
+function genPnlHash(bytes) {
+  var digest = typeof bytes === 'string'
+    ? Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, bytes, Utilities.Charset.UTF_8)
+    : Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, bytes);
+  return digest.map(function(b) {
+    return ('0' + ((b + 256) % 256).toString(16)).slice(-2);
+  }).join('');
 }
 
 function findOrCreateFolder() {

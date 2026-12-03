@@ -32,8 +32,10 @@ from pathlib import Path
 from flask import Flask, render_template_string, request, jsonify, Response, send_file, make_response
 try:
     from .cloud_storage import CloudStore, restore_latest
+    from . import monthly_close
 except ImportError:
     from cloud_storage import CloudStore, restore_latest
+    import monthly_close
 
 KST = timezone(timedelta(hours=9))
 
@@ -143,6 +145,126 @@ def _safe_ascii_header(val, limit=200):
     return clean.encode('ascii', 'replace').decode('ascii')[:limit]
 
 
+def _pnl_close_store():
+    injected = app.config.get('PNL_CLOSE_STORE')
+    if injected is not None:
+        return injected
+    local_dir = app.config.get('PNL_CLOSE_LOCAL_DIR') or os.environ.get('PNL_CLOSE_LOCAL_DIR')
+    if local_dir:
+        return monthly_close.LocalCloseStore(Path(local_dir))
+    if get_gas_config()['configured']:
+        return monthly_close.GasCloseStore(lambda action, payload: _call_gas_bridge(action, payload, retries=0))
+    if os.environ.get('RENDER'):
+        raise monthly_close.CloseError('archive_not_configured')
+    return monthly_close.LocalCloseStore(Path(_PROJECT_ROOT) / 'private' / 'automation' / 'pnl_close')
+
+
+_pnl_close_cache_lock = threading.Lock()
+_pnl_close_cache = {}
+
+
+def _pnl_close_cache_clear():
+    with _pnl_close_cache_lock:
+        _pnl_close_cache.clear()
+
+
+def _pnl_close_overview(store, months):
+    injected = app.config.get('PNL_CLOSE_STORE')
+    if injected is not None:
+        authority = ('test', id(injected))
+    elif app.config.get('PNL_CLOSE_LOCAL_DIR') or os.environ.get('PNL_CLOSE_LOCAL_DIR'):
+        authority = ('local', str(app.config.get('PNL_CLOSE_LOCAL_DIR') or os.environ['PNL_CLOSE_LOCAL_DIR']))
+    elif get_gas_config()['configured']:
+        cfg = get_gas_config()
+        authority = ('gas', cfg['url'], hashlib.sha256(cfg['token'].encode()).hexdigest())
+    else:
+        authority = ('local', str(Path(_PROJECT_ROOT) / 'private' / 'automation' / 'pnl_close'))
+    key = (authority, tuple(months))
+    now = (app.config.get('PNL_CLOSE_CLOCK') or time.monotonic)()
+    with _pnl_close_cache_lock:
+        cached = _pnl_close_cache.get(key)
+        if cached and cached[0] > now:
+            return copy.deepcopy(cached[1])
+    states = monthly_close.overview_states(store, months)
+    with _pnl_close_cache_lock:
+        _pnl_close_cache[key] = (now + 10, copy.deepcopy(states))
+    return states
+
+
+def _pnl_close_redact(data, affected):
+    result = copy.deepcopy(data)
+    for index, row in enumerate(result.get('monthly_series') or []):
+        code = affected.get(row.get('month'))
+        if code:
+            result['monthly_series'][index] = monthly_close.hidden_row(row['month'], code)
+    if affected:
+        result['profit_rollup'] = monthly_close.profit_rollup(result.get('monthly_series') or [])
+        sp = result.get('sales_profit')
+        if isinstance(sp, dict):
+            sp['profit_rollup'] = result['profit_rollup']
+            if isinstance(sp.get('monthly_series'), list):
+                safe = ('month', 'revenue', 'quantity_unit', 'total_quantity', 'active_sku_count')
+                sp['monthly_series'] = [({k: row[k] for k in safe if k in row}
+                                         if row.get('month') in affected else row)
+                                        for row in sp['monthly_series']]
+    return result
+
+
+def _pnl_close_overlay(data):
+    rows = data.get('monthly_series') or []
+    if not rows:
+        return data
+    months = [row['month'] for row in rows]
+    try:
+        states = _pnl_close_overview(_pnl_close_store(), months)
+    except Exception:
+        result = _pnl_close_redact(data, {month: 'CLOSE_ARCHIVE_UNAVAILABLE' for month in months})
+        result['_pnl_close'] = dict(status='unavailable', code='CLOSE_ARCHIVE_UNAVAILABLE',
+                                    message=monthly_close.REASONS_KO['CLOSE_ARCHIVE_UNAVAILABLE'])
+        return result
+    result = copy.deepcopy(data)
+    stale = {}
+    changed = False
+    for index, row in enumerate(result['monthly_series']):
+        active = states[row['month']]['active']
+        if active:
+            replacement = copy.deepcopy(active['row'])
+            replacement.update(close_status='confirmed', closed_at=active['at'], close_reason_codes=[])
+            result['monthly_series'][index] = replacement
+            changed = True
+        elif row.get('close_status') == 'confirmed':
+            stale[row['month']] = 'CLOSE_CANDIDATE_STALE'
+    if stale:
+        result = _pnl_close_redact(result, stale)
+    elif changed and all('profit' in row and 'data_status' in row for row in result['monthly_series']):
+        result['profit_rollup'] = monthly_close.profit_rollup(result['monthly_series'])
+    return result
+
+
+def _pnl_close_source():
+    if is_generation_configured():
+        reader = get_generation_reader()
+        record = reader.resolve() if reader else None
+        if record is None:
+            raise RuntimeError('generation_unavailable')
+        return copy.deepcopy(record.dashboard_data), reader
+    path = get_effective_dashboard_data_path()
+    with open(path, encoding='utf-8') as stream:
+        return json.load(stream), None
+
+
+def _pnl_workbook_bytes(month, reader=None):
+    if reader is not None:
+        return reader.get_excel_bytes(month)
+    explicit, fallbacks = get_pnl_search_context()
+    for folder in ([explicit] if explicit else fallbacks):
+        if folder:
+            path = Path(folder) / f'{month}_식품부문_손익결산서.xlsx'
+            if path.is_file():
+                return path.read_bytes()
+    return None
+
+
 @app.route('/dashboard_data.json')
 @app.route('/api/dashboard-data')
 def serve_dashboard_data():
@@ -183,7 +305,10 @@ def serve_dashboard_data():
             status_info['poll_interval'] = remote_syncer.poll_interval
             status_info['failure_backoff'] = remote_syncer.failure_backoff
 
-        data = copy.deepcopy(rec.dashboard_data)
+        try:
+            data = _pnl_close_overlay(copy.deepcopy(rec.dashboard_data))
+        except Exception:
+            return jsonify(error='월 결산 확정 기록을 검증할 수 없습니다', code='CLOSE_ARCHIVE_UNAVAILABLE'), 503
         data['_generation'] = status_info
         resp_body = json.dumps(data, ensure_ascii=False)
         response = Response(resp_body, mimetype='application/json')
@@ -202,7 +327,12 @@ def serve_dashboard_data():
     path = get_effective_dashboard_data_path()
     if not os.path.isfile(path):
         return jsonify({'error': '대시보드 데이터가 아직 생성되지 않았습니다'}), 404
-    response = send_file(path, mimetype='application/json', max_age=0)
+    try:
+        with open(path, encoding='utf-8') as stream:
+            data = _pnl_close_overlay(json.load(stream))
+    except Exception:
+        return jsonify(error='월 결산 확정 기록을 검증할 수 없습니다', code='CLOSE_ARCHIVE_UNAVAILABLE'), 503
+    response = Response(json.dumps(data, ensure_ascii=False), mimetype='application/json')
     response.headers['Cache-Control'] = 'no-store'
     return response
 
@@ -458,6 +588,35 @@ def download_pnl_excel():
     revision = request.args.get('revision')
     if revision and not re.fullmatch(r'[0-9a-fA-F]{12,64}', revision):
         return jsonify(error='유효하지 않은 revision 형식입니다'), 400
+
+    if not month:
+        try:
+            source, _ = _pnl_close_source()
+            month = source['metadata']['report_date'][:7]
+        except Exception:
+            return jsonify(error='월을 확인할 수 없습니다'), 503
+    try:
+        store = _pnl_close_store()
+        active = _pnl_close_overview(store, [month])[month]['active']
+    except Exception:
+        return jsonify(error='월 결산 확정 기록을 검증할 수 없습니다', code='CLOSE_ARCHIVE_UNAVAILABLE'), 503
+    if active:
+        try:
+            blob = monthly_close.confirmed_workbook(store, month, active)
+        except Exception:
+            return jsonify(error='확정 손익결산서 원본을 검증할 수 없습니다', code='CLOSE_ARCHIVE_UNAVAILABLE'), 503
+        response = send_file(io.BytesIO(blob), as_attachment=True,
+                             download_name=f'{month}_식품부문_손익결산서.xlsx',
+                             mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        response.headers['Cache-Control'] = 'no-store'
+        return response
+    try:
+        source, _ = _pnl_close_source()
+        row = next((r for r in source.get('monthly_series') or [] if r.get('month') == month), None)
+        if row and row.get('close_status') == 'confirmed':
+            return jsonify(error='확정 해제 후 새 결산 후보가 필요합니다', code='CLOSE_CANDIDATE_STALE'), 409
+    except Exception:
+        return jsonify(error='월 결산 자료를 읽을 수 없습니다'), 503
 
     if is_generation_configured():
         gen_reader = get_generation_reader()
@@ -1291,6 +1450,10 @@ def export_management_csv(dataset):
                     'cashflow': ['transaction_id', 'date', 'customer', 'deposit_amount', 'withdrawal_amount'],
                     'settlements': ['customer', 'net_amount', 'paid_amount', 'outstanding_amount']}
         columns = list(dict.fromkeys(k for row in rows for k in row)) or defaults[dataset]
+        if dataset == 'sales' and 'logistics' in columns:
+            columns = [key for key in columns if key not in ('logistics', 'logistics_status')]
+            at = columns.index('fees') + 1 if 'fees' in columns else len(columns)
+            columns[at:at] = ['logistics', 'logistics_status']
     def safe_cell(value):
         if value is None:
             return ''
@@ -4460,6 +4623,42 @@ def settlement_bundle_confirmations():
         return jsonify(success=False, code='SETTLEMENT_BUNDLE_LOAD_FAILED'), 503
 
 
+@app.route('/api/admin/pnl-close', methods=['POST'])
+@require_admin
+def admin_pnl_close():
+    body = request.get_json(silent=True) or {}
+    month = str(body.get('month') or '')
+    try:
+        monthly_close.month_end(month)
+    except monthly_close.CloseError:
+        return jsonify(success=False, code='INVALID_MONTH'), 400
+    action = body.get('action')
+    try:
+        store = _pnl_close_store()
+        if action == 'release':
+            if body.get('confirmed') is not True:
+                return jsonify(success=False, code='RELEASE_CONFIRMATION_REQUIRED'), 400
+            event = monthly_close.release(store, month, body.get('reason'))
+        elif action == 'confirm':
+            data, reader = _pnl_close_source()
+            row = next((r for r in data.get('monthly_series') or [] if r.get('month') == month), None)
+            if row is None:
+                return jsonify(success=False, code='MONTH_NOT_FOUND'), 404
+            workbook = _pnl_workbook_bytes(month, reader)
+            event = monthly_close.confirm(store, row, data.get('metadata') or {}, workbook or b'')
+        else:
+            return jsonify(success=False, code='INVALID_ACTION'), 400
+        return jsonify(success=True, month=month, action=action, id=event['id'], at=event['at'])
+    except monthly_close.CloseError as exc:
+        code = str(exc)
+        return jsonify(success=False, code=code,
+                       message=' / '.join(monthly_close.REASONS_KO.get(c, c) for c in code.split(','))), 409
+    except Exception:
+        return jsonify(success=False, code='CLOSE_ARCHIVE_UNAVAILABLE', message='확정 기록 저장소를 확인할 수 없습니다'), 503
+    finally:
+        _pnl_close_cache_clear()
+
+
 @app.route('/api/admin/settlement-bundle-confirmation', methods=['POST'])
 @require_admin
 def save_settlement_bundle_confirmation():
@@ -5059,6 +5258,7 @@ HTML_TEMPLATE = r"""
                         </div>
                     </div>
                     <div id="salesTrendMonthButtons" class="flex gap-1.5 overflow-x-auto max-w-full" role="group" aria-label="일별 매출 월 선택"></div>
+                    <div id="salesTrendTotals" class="grid grid-cols-2 sm:grid-cols-4 gap-1.5" aria-live="polite"></div>
                     <div id="salesTrendChartContainer" class="h-44 w-full flex items-end">
                         <!-- Bars -->
                     </div>
@@ -5136,7 +5336,8 @@ HTML_TEMPLATE = r"""
                                 <th id="salesColRevHeader" class="py-2.5 px-2.5 text-right font-mono w-28">순매출액</th>
                                 <th id="salesColAspHeader" class="py-2.5 px-2.5 text-right font-mono w-24">평균단가(ASP)</th>
                                 <th class="py-2.5 px-2.5 text-right font-mono w-24">매출원가</th>
-                                <th class="py-2.5 px-2.5 text-right font-mono w-24">수수료·물류비</th>
+                                <th class="py-2.5 px-2.5 text-right font-mono w-24">수수료</th>
+                                <th class="py-2.5 px-2.5 text-right font-mono w-24">물류비</th>
                                 <th class="py-2.5 px-3 text-right font-mono w-32">기여이익 (이익률%)</th>
                                 <th class="py-2.5 px-3 text-right w-36">현재 가용재고 (런웨이)</th>
                             </tr>
@@ -5167,7 +5368,7 @@ HTML_TEMPLATE = r"""
                     <table id="s5ProductTable" class="min-w-[900px] w-full text-left text-xs border-collapse">
                         <thead class="bg-slate-50 text-slate-600"><tr>
                             <th class="p-2">마스터상품명</th><th class="p-2 text-right">판매수량</th><th class="p-2 text-right">매출액</th><th class="p-2 text-right">평균단가</th>
-                            <th class="p-2 text-right">매출원가</th><th class="p-2 text-right">수수료/물류비</th><th class="p-2 text-right">기여이익(율)</th><th class="p-2 text-right">가용재고(런웨이)</th>
+                            <th class="p-2 text-right">매출원가</th><th id="s5ProductFeeHeader" class="p-2 text-right">수수료/물류비</th><th id="s5ProductProfitHeader" class="p-2 text-right">기여이익(율)</th><th class="p-2 text-right">가용재고(런웨이)</th>
                         </tr></thead>
                         <tbody id="s5ProductBody" class="divide-y divide-slate-100"></tbody>
                     </table>
@@ -5688,6 +5889,7 @@ HTML_TEMPLATE = r"""
             <div id="pnlMonthChips" class="grid grid-cols-2 sm:grid-cols-4 gap-2">
                 <!-- 동적 렌더링 카드 -->
             </div>
+            <div id="pnlCloseControls" class="rounded-xl border border-slate-200 bg-white p-3 text-xs"></div>
 
             <!-- 임시 집계 흑자 착시 방지 안내 배너 -->
             <div id="pnlProvisionalAlert" class="hidden rounded-xl border border-amber-300 bg-amber-50/90 p-3.5 text-xs text-amber-950 flex items-start gap-3">
@@ -7657,6 +7859,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             }
             if (allMasterData.length > 0) renderMasterTable();
             if (currentDashboardData) renderSettlementTable(currentDashboardData);
+            if (currentDashboardData && typeof renderPnLTab === 'function') renderPnLTab(currentDashboardData);
             const pdEl = document.getElementById('productDetailModal');
             if (pdEl && !pdEl.classList.contains('hidden') && currentDetailProdId) {
                 renderProductDetailModal(currentDetailProdId);
@@ -13143,11 +13346,15 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             const month = typeof renderSalesTab === 'function' ? (renderSalesTab._trendMonth || '') : '';
             const selected = (sp.products_by_month || {})[month] || sp;
             const transactions = Array.isArray(selected.transactions) ? selected.transactions : [];
-            const headers = ['상품코드', '상품명', '채널', '판매수량', '매출액(원)', '매출원가(원)', '추정수수료(원)', '기여이익(원)', '원래 상품명', '옵션코드'];
+            const hasLogisticsData = transactions.some(t => Object.prototype.hasOwnProperty.call(t, 'logistics'));
+            const headers = ['상품코드', '상품명', '채널', '판매수량', '매출액(원)', '매출원가(원)',
+                hasLogisticsData ? '수수료(원)' : '추정수수료(원)',
+                ...(hasLogisticsData ? ['물류비(원)', '물류비 상태'] : []), '기여이익(원)', '원래 상품명', '옵션코드'];
             const rows = [];
             if (transactions.length > 0) {
                 transactions.forEach(t => rows.push([t.product_code || '', t.display_name || t.product_name || '',
                     t.channel || '', t.quantity ?? '', t.revenue ?? '', t.cost ?? '', t.fees ?? '',
+                    ...(hasLogisticsData ? [t.logistics ?? '', t.logistics_status || ''] : []),
                     t.contribution_profit ?? '', t.product_name || '', t.option_code || '']));
             } else if (sp.daily_history && sp.daily_history.length > 0) {
                 sp.daily_history.forEach(h => {
@@ -14830,7 +15037,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
         // Reuse the final table results so cards share every filter, total and estimate.
         function renderMobileDetailList(tab) {
             const config = {
-                sales: ['salesDetailTableBody', 'mobileSalesList', 11],
+                sales: ['salesDetailTableBody', 'mobileSalesList', 12],
                 cashflow: ['cfRecentTableBody', 'mobileCashflowList', 5],
                 pnl: ['pnlChannelDetailBody', 'mobilePnlList', 7]
             }[tab];
@@ -14849,11 +15056,12 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                 const c = [...row.cells];
                 if (tab === 'sales') {
                     const name = c[2].querySelector('div');
-                    const profit = text(c[9]);
+                    const profit = text(c[10]);
                     return `<article><div class="card-meta">${badge(safe(c[0]) + ' · ' + safe(c[1]))}${badge(safe(c[3]))}</div>
                         <h3>${escapeHtml(name ? text(name) : text(c[2]))}</h3>
                         <dl class="card-metrics">${metric(escapeHtml(salesRevLabel), safe(c[5]), 'text-indigo-600')}${metric(`${escapeHtml(salesQtyLabel)} / ${escapeHtml(salesAspLabel)}`, safe(c[4]) + '개 / ' + safe(c[6]))}
-                        ${metric('기여이익 (이익률)', escapeHtml(profit), profit.startsWith('-') ? 'text-rose-600' : 'text-emerald-700')}${metric('현재 가용재고 (런웨이)', safe(c[10]))}</dl></article>`;
+                        ${metric('수수료', safe(c[8]))}${metric('물류비', safe(c[9]))}
+                        ${metric('기여이익 (이익률)', escapeHtml(profit), profit.startsWith('-') ? 'text-rose-600' : 'text-emerald-700')}${metric('현재 가용재고 (런웨이)', safe(c[11]))}</dl></article>`;
                 }
                 if (tab === 'cashflow') {
                     const deposit = text(c[1]) === '입금';
@@ -14877,18 +15085,36 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             const rows = new Map();
             const s5Sp = s5SalesData.sales_profit || {};
             const s5Month = ((s5Sp.products_by_month || {})[typeof renderSalesTab === 'function' ? renderSalesTab._trendMonth : null] || {}).transactions;
-            (Array.isArray(s5Month) ? s5Month : (s5Sp.transactions || [])).forEach(t => {
+            const transactions = Array.isArray(s5Month) ? s5Month : (s5Sp.transactions || []);
+            const hasLogisticsData = transactions.some(t => Object.prototype.hasOwnProperty.call(t, 'logistics'));
+            const headerRow = document.querySelector('#s5ProductTable thead tr');
+            const feeHeader = document.getElementById('s5ProductFeeHeader');
+            if (feeHeader) feeHeader.textContent = hasLogisticsData ? '수수료' : '수수료/물류비';
+            if (headerRow && typeof headerRow.insertBefore === 'function') {
+                let logisticsHeader = document.getElementById('s5ProductLogisticsHeader');
+                if (hasLogisticsData && !logisticsHeader) {
+                    logisticsHeader = document.createElement('th');
+                    logisticsHeader.id = 's5ProductLogisticsHeader';
+                    logisticsHeader.className = 'p-2 text-right';
+                    logisticsHeader.textContent = '물류비';
+                    headerRow.insertBefore(logisticsHeader, document.getElementById('s5ProductProfitHeader'));
+                } else if (!hasLogisticsData && logisticsHeader) logisticsHeader.remove();
+            }
+            transactions.forEach(t => {
                 const ch = t.channel || '';
                 if (channel !== 'all' && !(channel === 'coupang' ? ['coupang', 'coupang_growth', 'rocket_growth'].includes(ch) : ch === channel)) return;
                 const code = String(t.product_code || t.item_id || '').trim();
                 if (!code) return;
                 if (!rows.has(code)) rows.set(code, { code, name: t.master_name || t.product_name || code, displayName: '',
-                    qty: 0, revenue: 0, cost: 0, fees: 0, profit: 0, costKnown: true, feesKnown: true, profitKnown: true });
+                    qty: 0, revenue: 0, cost: 0, fees: 0, logistics: 0, profit: 0,
+                    costKnown: true, feesKnown: true, logisticsKnown: true, profitKnown: true });
                 const r = rows.get(code);
                 if (t.display_name) r.displayName = t.display_name;
                 r.qty += Number(t.quantity || 0);
                 r.revenue += Number(t.revenue || 0);
-                for (const [field, known, source] of [['cost', 'costKnown', 'cost'], ['fees', 'feesKnown', 'fees'], ['profit', 'profitKnown', 'contribution_profit']]) {
+                for (const [field, known, source] of [['cost', 'costKnown', 'cost'], ['fees', 'feesKnown', 'fees'],
+                    ['logistics', 'logisticsKnown', 'logistics'], ['profit', 'profitKnown', 'contribution_profit']]) {
+                    if (field === 'logistics' && !hasLogisticsData) continue;
                     if (t[source] === null || t[source] === undefined) r[known] = false;
                     else r[field] += Number(t[source]);
                 }
@@ -14912,7 +15138,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             });
             const count = document.getElementById('s5ProductCount');
             if (count) count.textContent = `${list.length}종`;
-            const profitText = r => r.profitKnown ? `${fmtWon(r.profit)} (${r.margin === null ? '-' : r.margin.toFixed(1) + '%'})` : '미산출';
+            const profitText = r => r.profitKnown ? `${fmtWon(r.profit)} (${r.margin === null ? '-' : r.margin.toFixed(1) + '%'})${hasLogisticsData && !r.logisticsKnown ? ' · 물류비 제외' : ''}` : '미산출';
             const stockText = r => `${r.stock === null ? '-' : `${fmtNum(r.stock)}개`} (${escapeHtml(r.runwayText)})`;
             const profitClass = r => r.margin !== null && r.margin < 10 ? 'text-rose-700 font-bold' : 'text-slate-900';
             const runwayClass = r => r.runway !== null && r.runway < 30 ? 'text-rose-700 font-bold' : 'text-slate-900';
@@ -14923,14 +15149,17 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                 <td class="p-2 text-right font-mono whitespace-nowrap">${r.qty > 0 ? fmtWon(Math.round(r.revenue / r.qty)) : '-'}</td>
                 <td class="p-2 text-right font-mono whitespace-nowrap">${r.costKnown ? fmtWon(r.cost) : '미산출'}</td>
                 <td class="p-2 text-right font-mono whitespace-nowrap">${r.feesKnown ? fmtWon(r.fees) : '미산출'}</td>
+                ${hasLogisticsData ? `<td class="p-2 text-right font-mono whitespace-nowrap">${r.logisticsKnown ? fmtWon(r.logistics) : '물류비 미입력'}</td>` : ''}
                 <td class="p-2 text-right font-mono whitespace-nowrap ${profitClass(r)}">${profitText(r)}</td>
                 <td class="p-2 text-right font-mono whitespace-nowrap ${runwayClass(r)}">${stockText(r)}</td>
-            </tr>`).join('') : '<tr><td colspan="8" class="p-5 text-center text-slate-500">해당 채널의 상품 내역이 없습니다.</td></tr>';
+            </tr>`).join('') : `<tr><td colspan="${hasLogisticsData ? 9 : 8}" class="p-5 text-center text-slate-500">해당 채널의 상품 내역이 없습니다.</td></tr>`;
             const cards = document.getElementById('s5ProductCards');
             if (cards) cards.innerHTML = list.length ? list.map(r => `<article>
                 <h3>${escapeHtml(r.name)}</h3>
                 <dl>
                     <div><dt>매출액 · 판매수량</dt><dd>${fmtWon(r.revenue)} · ${fmtNum(r.qty)}개</dd></div>
+                    <div><dt>${hasLogisticsData ? '수수료' : '수수료/물류비'}</dt><dd>${r.feesKnown ? fmtWon(r.fees) : '미산출'}</dd></div>
+                    ${hasLogisticsData ? `<div><dt>물류비</dt><dd>${r.logisticsKnown ? fmtWon(r.logistics) : '물류비 미입력'}</dd></div>` : ''}
                     <div><dt>기여이익(율)</dt><dd class="${profitClass(r)}">${profitText(r)}</dd></div>
                     <div><dt>가용재고(런웨이)</dt><dd class="${runwayClass(r)}">${stockText(r)}</dd></div>
                 </dl>
@@ -14950,7 +15179,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             put('s5DailyDate', salesDay ? `(${salesDay})` : '');
             put('s5DailyRevenue', kpi.revenue == null ? '-' : fmtWon(kpi.revenue));
             const profit = kpi.contribution_profit ?? kpi.matched_contribution_profit;
-            put('s5DailyProfit', profit == null ? '-' : `${fmtWon(profit)}${kpi.contribution_profit == null ? ' (확인분)' : ''}`);
+            put('s5DailyProfit', profit == null ? '-' : `${fmtWon(profit)}${kpi.contribution_profit == null ? ' (확인분)' : ''}${kpi.profit_excludes_logistics ? ' · 물류비 제외' : ''}`);
             show('s5DailyMargin', kpi.contribution_profit != null && kpi.revenue > 0,
                  kpi.contribution_profit != null && kpi.revenue > 0 ? `· 이익률 ${(kpi.contribution_profit / kpi.revenue * 100).toFixed(1)}%` : '');
             const completeDay = ['collected', 'collected_zero'].includes(kpi.coupang_daily_status);
@@ -14979,9 +15208,15 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             const month = monthly.month || salesDay.slice(0, 7);
             const [year, number] = month.split('-').map(Number);
             const previousMonth = `${number === 1 ? year - 1 : year}-${String(number === 1 ? 12 : number - 1).padStart(2, '0')}`;
-            const previous = (sp.monthly_series || d.monthly_series || []).find(m => m.month === previousMonth);
-            const fChange = forecast != null && previous?.revenue != null ? pct(forecast - previous.revenue, previous.revenue) : null;
-            show('s5ForecastCompare', !!fChange, fChange ? `전월 실적 ${fmtWon(previous.revenue)} 대비 ${fChange}` : '');
+            // 월말 예상과 같은 매출 탭 기준(일별)끼리 비교한다. 전월에 빠진 날·채널이 있으면 숨긴다.
+            const previousDays = (sp.daily_series_by_month || {})[previousMonth] || [];
+            const previousLength = new Date(Date.UTC(year, number - 1, 0)).getUTCDate();
+            const previousComplete = previousDays.length === previousLength && new Set(previousDays.map(r => r.date)).size === previousLength
+                && previousDays.every(r => String(r.date).startsWith(`${previousMonth}-`) && r.revenue != null
+                    && ['coupang_growth', 'smartstore', 'cafe24'].every(key => (r.channels || []).some(c => c.channel === key && c.revenue != null)));
+            const previousRevenue = previousComplete ? previousDays.reduce((sum, r) => sum + r.revenue, 0) : null;
+            const fChange = forecast != null && previousRevenue != null ? pct(forecast - previousRevenue, previousRevenue) : null;
+            show('s5ForecastCompare', !!fChange, fChange ? `전월 실적 ${fmtWon(previousRevenue)} 대비 ${fChange}` : '');
             const colors = { coupang_growth: 'bg-indigo-500', smartstore: 'bg-emerald-500', cafe24: 'bg-amber-500', b2b: 'bg-sky-500' };
             const names = { coupang_growth: '쿠팡', smartstore: '스마트스토어', cafe24: '카페24', b2b: 'B2B' };
             const shares = new Map();
@@ -15030,16 +15265,64 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             }
             const channels = Array.isArray(entry.channels) ? entry.channels : [];
             const amount = (...names) => {
-                const item = channels.find(channel => names.includes(channel.channel));
-                if (!item) return '0원';
-                return item.revenue !== null && item.revenue !== undefined ? fmtWon(item.revenue) : '미수집';
+                const items = channels.filter(channel => names.includes(channel.channel));
+                if (!items.length) return '0원';
+                return items.every(item => item.revenue !== null && item.revenue !== undefined)
+                    ? fmtWon(items.reduce((sum, item) => sum + item.revenue, 0)) : '미수집';
             };
             const coupang = amount('coupang_growth', 'coupang', 'rocket_growth');
             detail.textContent = `${label} 합계 ${fmtWon(entry.revenue)} · ${entry.hasCoupangDaily === false ? '쿠팡 미포함(미수집)' : '쿠팡 ' + coupang} · 스마트스토어 ${amount('smartstore')} · 카페24 ${amount('cafe24')}`;
         }
 
+        // 일별 추이 채널 구분: 쿠팡 = 로켓그로스(2P) + 판매자배송(3P). 막대 누적과 월 합계가 같은 목록을 쓴다.
+        function salesTrendChannelGroups() {
+            return [
+                { key: 'coupang', label: '쿠팡(2P+3P)', color: 'bg-indigo-500', names: ['coupang_growth', 'coupang', 'rocket_growth'] },
+                { key: 'smartstore', label: '스마트스토어', color: 'bg-emerald-500', names: ['smartstore'] },
+                { key: 'cafe24', label: '카페24', color: 'bg-amber-500', names: ['cafe24'] },
+                { key: 'b2b', label: 'B2B', color: 'bg-teal-500', names: ['b2b'] }
+            ];
+        }
+
+        function salesTrendBarSegments(entry) {
+            const channels = Array.isArray(entry.channels) ? entry.channels : [];
+            const parts = salesTrendChannelGroups().map(group => ({ color: group.color, value: channels
+                .filter(c => group.names.includes(c.channel) && c.revenue > 0).reduce((sum, c) => sum + c.revenue, 0) }))
+                .filter(part => part.value > 0);
+            const base = Math.max(entry.revenue || 0, parts.reduce((sum, part) => sum + part.value, 0));
+            return base > 0 ? parts.map(part => `<span class="${part.color} block w-full" style="height:${(part.value / base * 100).toFixed(2)}%"></span>`).join('') : '';
+        }
+
+        function renderSalesTrendTotals(list) {
+            const box = document.getElementById('salesTrendTotals');
+            if (!box) return;
+            const days = (list || []).filter(item => item.revenue !== null && item.revenue !== undefined);
+            if (!days.length) {
+                box.innerHTML = '';
+                return;
+            }
+            const card = (label, color, value, note) => `<div class="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 min-w-0">
+                <div class="flex items-center gap-1 text-[10px] text-slate-500">${color ? `<span class="w-2 h-2 rounded-full ${color}"></span>` : ''}<span class="whitespace-nowrap">${label}</span></div>
+                <div class="text-sm font-bold font-mono text-slate-900 whitespace-nowrap">${value}</div>
+                ${note ? `<div class="text-[10px] text-amber-700">${note}</div>` : ''}</div>`;
+            const month = Number(String(days[0].date || '').slice(5, 7));
+            const coupangMissing = days.filter(item => item.hasCoupangDaily === false).length;
+            const cards = [card(`${month}월 총 합계`, '', fmtWon(days.reduce((sum, item) => sum + item.revenue, 0)), '')];
+            salesTrendChannelGroups().forEach(group => {
+                const items = days.flatMap(item => (item.channels || []).filter(c => group.names.includes(c.channel)));
+                if (group.key === 'b2b' && !items.length) return;
+                const known = items.filter(c => c.revenue !== null && c.revenue !== undefined);
+                const unknown = items.length - known.length;
+                const allMissing = group.key === 'coupang' && coupangMissing === days.length;
+                const note = group.key === 'coupang' && coupangMissing ? `${coupangMissing}일 미수집 제외` : unknown ? '미수집 항목 제외' : '';
+                const value = allMissing || (items.length && !known.length) ? '미수집' : fmtWon(known.reduce((sum, c) => sum + c.revenue, 0));
+                cards.push(card(group.label, group.color, value, note));
+            });
+            box.innerHTML = cards.join('');
+        }
+
         function selectSalesTrendDate(day) {
-            if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !(renderSalesTab._trendDates || []).includes(day)) return;
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(day) ||!(renderSalesTab._trendDates || []).includes(day)) return;
             const previous = document.getElementById('salesTrendBar-' + renderSalesTab._trendDate);
             if (previous) {
                 previous.style.outline = '';
@@ -15450,7 +15733,8 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                         profitBadgeWrapEl.innerHTML = kpiProfitA.badgeHtml;
                     }
                     if (profitSubEl) {
-                        profitSubEl.innerText = kpiProfitA.isMatchedOnly ? '원가 미확인 제외 확인분' : '';
+                        profitSubEl.innerText = [kpiProfitA.isMatchedOnly ? '원가 미확인 제외 확인분' : '',
+                            dKpi.profit_excludes_logistics ? '물류비 미입력 제외' : ''].filter(Boolean).join(' · ');
                     }
                 }
             }
@@ -15943,6 +16227,8 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             }
             renderSalesTab._trendDateMonth = salesTrendMonthSelected;
             if (typeof renderSalesTrendDayDetail === 'function') renderSalesTrendDayDetail(renderSalesTab._trendDate);
+            const stackedTrend = !activeMcChannel && (!currentSalesChannelFilter || currentSalesChannelFilter === 'all');
+            if (typeof renderSalesTrendTotals === 'function') renderSalesTrendTotals(stackedTrend ? trendList : []);
             const legendWrap = document.getElementById('salesTrendLegend');
             if (legendWrap) {
                 legendWrap.innerHTML = `
@@ -16037,13 +16323,15 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                         const tooltipText = `${t.date}: ${hasData ? fmtWon(rev) : '미수집 / 미확인'}${coupangTitleNote}`;
                         const barTitle = isCoupangMissing ? `쿠팡 일별 미수집 (${t.date}: ${hasData ? fmtWon(rev) : '0원'})` : tooltipText;
 
+                        const segments = stackedTrend && isPos && typeof salesTrendBarSegments === 'function' ? salesTrendBarSegments(t) : '';
+
                         return `
                             <button type="button" class="flex-1 flex flex-col items-center group relative cursor-pointer" style="min-width:44px;${t.date === renderSalesTab._trendDate ? 'outline:2px solid #0f172a;outline-offset:-2px' : ''}" title="${escapeHtml(barTitle)}" aria-label="${escapeHtml(tooltipText)}" id="salesTrendBar-${escapeHtml(t.date || '')}" data-sales-date="${escapeHtml(t.date || '')}" data-sales-latest="${isLatest}" aria-pressed="${t.date === renderSalesTab._trendDate}" onclick="selectSalesTrendDate('${/^\d{4}-\d{2}-\d{2}$/.test(t.date || '') ? t.date : ''}')">
                                 ${topLabel}
                                 ${isCoupangMissing ? '<span class="text-[8px] leading-none text-slate-500 whitespace-nowrap tracking-tight">쿠팡 미포함</span>' : ''}
                                 <!-- 양수 막대 영역 (기준선 위) -->
                                 <div class="w-full h-24 flex items-end justify-center">
-                                    ${isPos ? `<div class="${isCoupangMissing ? 'bg-slate-300' : isLatest ? 'bg-violet-600' : chartBarColor} ${isLatest && isCoupangMissing ? 'ring-2 ring-violet-600' : ''} w-full rounded-t-sm transition-all group-hover:brightness-95" style="height: ${posHeightPct}%;"></div>` : ''}
+                                    ${isPos ? `<div class="${isCoupangMissing ? 'bg-slate-300' : isLatest ? 'bg-violet-600' : chartBarColor} ${isLatest && (isCoupangMissing || segments) ? 'ring-2 ring-violet-600' : ''} w-full flex flex-col-reverse overflow-hidden rounded-t-sm transition-all group-hover:brightness-95" style="height: ${posHeightPct}%;">${segments}</div>` : ''}
                                     ${!hasData ? `<div class="w-full h-full border-b border-dashed border-slate-200"></div>` : ''}
                                 </div>
                                 <!-- 기준선 (0선) -->
@@ -16186,9 +16474,11 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                             rev: 0,
                             cost: 0,
                             fees: 0,
+                            logistics: 0,
                             profit: 0,
                             hasCost: false,
                             hasFees: false,
+                            hasLogistics: true,
                             hasProfit: false
                         };
                     }
@@ -16202,6 +16492,8 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                         prodMap[key].fees += Number(t.fees);
                         prodMap[key].hasFees = true;
                     }
+                    if (t.logistics === null || t.logistics === undefined) prodMap[key].hasLogistics = false;
+                    else prodMap[key].logistics += Number(t.logistics);
                     if (t.contribution_profit !== null && t.contribution_profit !== undefined) {
                         prodMap[key].profit += Number(t.contribution_profit);
                         prodMap[key].hasProfit = true;
@@ -16215,6 +16507,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                         ...r,
                         cost: r.hasCost ? r.cost : null,
                         fees: r.hasFees ? r.fees : null,
+                        logistics: r.hasLogistics ? r.logistics : null,
                         profit: (r.hasCost && r.hasFees && r.hasProfit) ? r.profit : null
                     };
                 });
@@ -16313,7 +16606,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                         : (activeMcChannel
                             ? `${activeMcChannel.chipText} — ${activeMcChannel.subText} (상세 내역은 상단 '상세 진단'에서 확인)`
                             : '해당 조건에 부합하는 상품별 매출 데이터가 없습니다.');
-                    dtTbody.innerHTML = `<tr><td colspan="11" class="py-6 text-center text-slate-500 text-xs">${escapeHtml(emptyRowMsg)}</td></tr>`;
+                    dtTbody.innerHTML = `<tr><td colspan="12" class="py-6 text-center text-slate-500 text-xs">${escapeHtml(emptyRowMsg)}</td></tr>`;
                 } else {
                     dtTbody.innerHTML = detailRows.map((r, idx) => {
                         const m = r.master || findMasterByCode(r.code);
@@ -16323,6 +16616,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                         const asp = r.qty > 0 ? Math.round(r.rev / r.qty) : (r.asp || 0);
                         const cost = r.cost !== undefined && r.cost !== null ? r.cost : null;
                         const fees = r.fees !== undefined && r.fees !== null ? r.fees : null;
+                        const logistics = r.logistics !== undefined && r.logistics !== null ? r.logistics : null;
                         const profit = r.profit !== undefined && r.profit !== null ? r.profit : null;
                         const marginPctNum = (profit !== null && r.rev > 0) ? ((profit / r.rev) * 100) : null;
                         const marginPctStr = marginPctNum !== null ? marginPctNum.toFixed(1) + '%' : '-';
@@ -16360,21 +16654,21 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                         } else if (profit < 0) {
                             profitCell = `
                                 <div class="flex flex-col items-end gap-0.5">
-                                    <span class="font-mono font-bold text-rose-600">-${fmtWon(Math.abs(profit))}</span>
+                                    <span class="font-mono font-bold text-rose-600">-${fmtWon(Math.abs(profit))}${logistics === null ? ' · 물류비 제외' : ''}</span>
                                     <span class="px-1.5 py-0.2 rounded text-[10px] border ${marginBadgeClass}">${marginPctStr}</span>
                                 </div>
                             `;
                         } else if (profit === 0) {
                             profitCell = `
                                 <div class="flex flex-col items-end gap-0.5">
-                                    <span class="font-mono font-bold text-slate-600">0원</span>
+                                    <span class="font-mono font-bold text-slate-600">0원${logistics === null ? ' · 물류비 제외' : ''}</span>
                                     <span class="px-1.5 py-0.2 rounded text-[10px] border bg-slate-100 text-slate-600 border-slate-200">0.0%</span>
                                 </div>
                             `;
                         } else {
                             profitCell = `
                                 <div class="flex flex-col items-end gap-0.5">
-                                    <span class="font-mono font-bold text-slate-900">${fmtWon(profit)}</span>
+                                    <span class="font-mono font-bold text-slate-900">${fmtWon(profit)}${logistics === null ? ' · 물류비 제외' : ''}</span>
                                     <span class="px-1.5 py-0.2 rounded text-[10px] border ${marginBadgeClass}">+${marginPctStr}</span>
                                 </div>
                             `;
@@ -16394,6 +16688,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                                 <td class="py-2.5 px-2.5 text-right font-mono text-slate-700 whitespace-nowrap">${fmtWon(asp)}</td>
                                 <td class="py-2.5 px-2.5 text-right font-mono text-slate-600 whitespace-nowrap">${cost !== null ? fmtWon(cost) : '<span class="text-slate-400">-</span>'}</td>
                                 <td class="py-2.5 px-2.5 text-right font-mono text-slate-600 whitespace-nowrap">${fees !== null ? fmtWon(fees) : '<span class="text-slate-400">-</span>'}</td>
+                                <td class="py-2.5 px-2.5 text-right font-mono text-slate-600 whitespace-nowrap">${logistics !== null ? fmtWon(logistics) : '<span class="text-amber-700">물류비 미입력</span>'}</td>
                                 <td class="py-2.5 px-3 text-right whitespace-nowrap">${profitCell}</td>
                                 <td class="py-2.5 px-3 text-right whitespace-nowrap">${stockHtml}</td>
                             </tr>
@@ -16420,6 +16715,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                             <td class="py-3 px-2.5 text-right font-mono text-slate-400">-</td>
                             <td class="py-3 px-2.5 text-right font-mono text-slate-400">미산출</td>
                             <td class="py-3 px-2.5 text-right font-mono text-slate-400">미산출</td>
+                            <td class="py-3 px-2.5 text-right font-mono text-slate-400">미산출</td>
                             <td class="py-3 px-3 text-right font-mono font-bold text-slate-400">미산출</td>
                             <td class="py-3 px-3 text-right text-slate-500 font-normal text-[11px]">-</td>
                         </tr>
@@ -16430,16 +16726,19 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                     const activeRows = detailRows.filter(r => (r.rev || 0) > 0 || (r.qty || 0) > 0);
                     const hasNullCostInActive = activeRows.some(r => r.cost === null || r.cost === undefined);
                     const hasNullFeesInActive = activeRows.some(r => r.fees === null || r.fees === undefined);
+                    const hasNullLogisticsInActive = activeRows.some(r => r.logistics === null || r.logistics === undefined);
                     const hasNullProfitInActive = activeRows.some(r => r.profit === null || r.profit === undefined);
 
                     const sumCost = hasNullCostInActive ? null : activeRows.reduce((s, r) => s + r.cost, 0);
                     const sumFees = hasNullFeesInActive ? null : activeRows.reduce((s, r) => s + r.fees, 0);
+                    const sumLogistics = hasNullLogisticsInActive ? null : activeRows.reduce((s, r) => s + r.logistics, 0);
                     const sumProfit = hasNullProfitInActive ? null : activeRows.reduce((s, r) => s + r.profit, 0);
                     const avgMarginPct = (sumRev > 0 && sumProfit !== null) ? ((sumProfit / sumRev) * 100).toFixed(1) : '-';
                     const avgAsp = sumQty > 0 ? Math.round(sumRev / sumQty) : 0;
 
                     const costCellText = sumCost !== null ? fmtWon(sumCost) : '<span class="text-slate-400">미산출</span>';
                     const feesCellText = sumFees !== null ? fmtWon(sumFees) : '<span class="text-slate-400">미산출</span>';
+                    const logisticsCellText = sumLogistics !== null ? fmtWon(sumLogistics) : '<span class="text-amber-700">물류비 미입력</span>';
                     const activeSummary = showingPastTrend ? {} : (currentSalesChannelFilter === 'all' ? sp.monthly : (sp.channels && sp.channels[currentSalesChannelFilter])) || {};
                     const tfootProfitA = formatContributionProfitA(
                         sumProfit !== null ? sumProfit : activeSummary.contribution_profit,
@@ -16450,7 +16749,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                     let profitCellHtml = '<span class="text-slate-400">-</span>';
                     if (tfootProfitA.hasValue) {
                         const profColor = (tfootProfitA.val < 0) ? 'text-rose-600' : 'text-emerald-700';
-                        profitCellHtml = `<span class="${profColor}">${tfootProfitA.text} ${avgMarginPct !== '-' ? `(${avgMarginPct}%)` : ''}</span>${tfootProfitA.badgeHtml ? ' ' + tfootProfitA.badgeHtml : ''}`;
+                        profitCellHtml = `<span class="${profColor}">${tfootProfitA.text} ${avgMarginPct !== '-' ? `(${avgMarginPct}%)` : ''}${hasNullLogisticsInActive ? ' · 물류비 제외' : ''}</span>${tfootProfitA.badgeHtml ? ' ' + tfootProfitA.badgeHtml : ''}`;
                     }
                     const footLabelText = metricMeta.footLabel(detailRows.length, mcIncludedOrderCount || detailRows.length);
 
@@ -16462,6 +16761,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                             <td class="py-3 px-2.5 text-right font-mono text-slate-700">${fmtWon(avgAsp)}</td>
                             <td class="py-3 px-2.5 text-right font-mono text-slate-700">${costCellText}</td>
                             <td class="py-3 px-2.5 text-right font-mono text-slate-700">${feesCellText}</td>
+                            <td class="py-3 px-2.5 text-right font-mono text-slate-700">${logisticsCellText}</td>
                             <td class="py-3 px-3 text-right font-mono font-bold">
                                 ${profitCellHtml}
                             </td>
@@ -16813,6 +17113,29 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             renderMobileDetailList('cashflow');
         }
 
+        async function submitPnlClose(action) {
+            if (!isAdminMode || !currentDashboardData || currentPnlMonth === 'all') return;
+            const month = currentPnlMonth;
+            let reason = '';
+            if (action === 'release') {
+                reason = (document.getElementById('pnlReleaseReason')?.value || '').trim();
+                if (!reason) { notifyUser('확정 해제 사유를 입력하세요.', 'warning'); return; }
+                if (!await showConfirmModal(`${month} 결산 확정을 해제하시겠습니까? 이전 기록과 엑셀은 보관됩니다.`,
+                                            {title: '결산 확정 해제', danger: true})) return;
+            } else if (!await showConfirmModal(`${month} 결산을 확정하시겠습니까? 현재 수치와 엑셀이 보관됩니다.`,
+                                               {title: '결산 확정'})) return;
+            try {
+                const res = await adminFetch('/api/admin/pnl-close', {
+                    method: 'POST', headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({month, action, reason, confirmed: action === 'release'})
+                });
+                const result = await res.json();
+                if (!res.ok || !result.success) throw new Error(result.message || result.code || '확정 처리 실패');
+                notifyUser(action === 'confirm' ? '결산을 확정했습니다.' : '결산 확정을 해제했습니다.', 'success');
+                await loadDashboardData(false);
+            } catch (err) { notifyUser(err.message || '결산 처리 실패', 'error'); }
+        }
+
         function renderPnLTab(d) {
             if (!d) return;
             const sp = d.sales_profit || {};
@@ -16827,6 +17150,33 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             // 1. monthly_series 데이터 확보 및 정렬
             const rawMonthlySeries = d.monthly_series || (d.sales_profit && d.sales_profit.monthly_series) || [];
             const sortedSeries = [...rawMonthlySeries].sort((a, b) => (a.month || '').localeCompare(b.month || ''));
+            const closeControl = document.getElementById('pnlCloseControls');
+            if (closeControl) {
+                const row = sortedSeries.find(m => m.month === currentPnlMonth);
+                const reasonLabels = {
+                    AGENCY_EXTRA_SETTLEMENT_MISSING: '플랜디에이 추가 정산서 대기',
+                    AGENCY_SETTLEMENT_MISSING: '쿠팡 대행 정산 자료 없음',
+                    AGENCY_STATEMENT_MISSING: '플랜디에이 정산서 없음',
+                    GAEMI_FILE_MISSING: '개미창고 정산 파일 없음',
+                    BANK_MONTH_END_MISSING: '은행 월말 자료 없음',
+                    HOMETAX_SALES_MONTH_END_MISSING: '홈택스 매출 월말 자료 없음',
+                    HOMETAX_PURCHASE_MONTH_END_MISSING: '홈택스 매입 월말 자료 없음',
+                    MONTH_NOT_COMPLETE: '월 손익 계산 미완료',
+                    CLOSE_EVIDENCE_MISSING: '새 결산 자료 재생성 필요',
+                    CLOSE_ARCHIVE_UNAVAILABLE: '확정 기록을 읽지 못해 월 손익을 표시할 수 없습니다',
+                    CLOSE_CANDIDATE_STALE: '확정 해제 후 새 결산 후보 생성이 필요합니다'
+                };
+                const confirmed = row?.close_status === 'confirmed';
+                const reasons = row ? (row.close_reason_codes || ['CLOSE_EVIDENCE_MISSING']) : [];
+                const badge = row?.close_status === 'unavailable' ? '조회 오류' :
+                    row?.close_status === 'rebuild_required' ? '재생성 필요' :
+                    confirmed ? `확정(${escapeHtml((row.closed_at || '').slice(0, 10))})` : '잠정';
+                const action = typeof isAdminMode !== 'undefined' && isAdminMode && row ? (confirmed
+                    ? `<label class="ml-2">해제 사유 <input id="pnlReleaseReason" maxlength="500" class="rounded border px-2 py-1" aria-label="결산 확정 해제 사유"></label><button type="button" onclick="submitPnlClose('release')" class="ml-2 rounded border px-2 py-1">확정 해제</button>`
+                    : `<button type="button" onclick="submitPnlClose('confirm')" ${reasons.length ? 'disabled' : ''} class="ml-2 rounded border px-2 py-1 disabled:opacity-40">결산 확정</button>`) : '';
+                closeControl.innerHTML = `<span class="font-bold">${badge}</span>${action}` +
+                    (row && reasons.length ? `<div class="mt-1 text-amber-800">${reasons.map(code => escapeHtml(reasonLabels[code] || `자료 확인 필요 (${code})`)).join(' · ')}</div>` : '');
+            }
 
             // 현재 선택된 월 유효성 검증
             if (currentPnlMonth !== 'all' && sortedSeries.length > 0 && !sortedSeries.some(m => m.month === currentPnlMonth)) {
@@ -16839,23 +17189,32 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             const periodStr = (minMonth && maxMonth && minMonth !== maxMonth) ? `${minMonth} ~ ${maxMonth}` : (maxMonth || '전체');
 
             // 2. 누적 금액 산출 및 미산출/확정 월 분리
-            const sumAllRev = sortedSeries.reduce((s, m) => s + (m.revenue || 0), 0);
-            const uncalcMonths = sortedSeries.filter(m => (m.profit == null || m.cost == null || m.fees == null) && (m.revenue || 0) > 0);
-            const confirmedMonths = sortedSeries.filter(m => m.profit != null && !m.provisional && m.data_status !== 'partial');
+            const closeGapMonths = sortedSeries.filter(m => !!m.close_error_code);
+            const hasCloseGap = closeGapMonths.length > 0;
+            const sumAllRev = hasCloseGap ? null : sortedSeries.reduce((s, m) => s + (m.revenue || 0), 0);
+            const uncalcMonths = sortedSeries.filter(m => !!m.close_error_code ||
+                ((m.profit == null || m.cost == null || m.fees == null) && (m.revenue || 0) > 0));
+            const confirmedMonths = sortedSeries.filter(m => m.profit != null && (m.close_status === 'confirmed' ||
+                (m.close_status === undefined && !m.provisional && m.data_status !== 'partial')));
             const hasUncalcProfit = uncalcMonths.length > 0;
 
             const sumAllProfit = hasUncalcProfit ? null : sortedSeries.reduce((s, m) => s + m.profit, 0);
-            const hasNullCostInSeries = sortedSeries.some(m => m.cost == null && (m.revenue || 0) > 0);
-            const hasNullFeesInSeries = sortedSeries.some(m => m.fees == null && (m.revenue || 0) > 0);
+            const hasNullCostInSeries = sortedSeries.some(m => !!m.close_error_code || (m.cost == null && (m.revenue || 0) > 0));
+            const hasNullFeesInSeries = sortedSeries.some(m => !!m.close_error_code || (m.fees == null && (m.revenue || 0) > 0));
             const sumAllCost = hasNullCostInSeries ? null : sortedSeries.reduce((s, m) => s + (m.cost || 0), 0);
             const sumAllFees = hasNullFeesInSeries ? null : sortedSeries.reduce((s, m) => s + (m.fees || 0), 0);
 
             // 확정월 부분합 (3차 계약 profit_rollup 연동 지원)
             const rollup = d.profit_rollup || sp.profit_rollup;
-            const confirmedPartialProfit = rollup?.confirmed_partial_profit !== undefined
+            const hasCloseJournal = sortedSeries.some(m => m.close_status !== undefined);
+            const confirmedPartialProfit = hasCloseJournal
+                ? (confirmedMonths.length ? confirmedMonths.reduce((s, m) => s + m.profit, 0) : null)
+                : rollup?.confirmed_partial_profit !== undefined
                 ? rollup.confirmed_partial_profit
                 : (confirmedMonths.length > 0 ? confirmedMonths.reduce((s, m) => s + m.profit, 0) : null);
-            const confirmedPeriodStr = rollup?.confirmed_months?.length
+            const confirmedPeriodStr = hasCloseJournal
+                ? (confirmedMonths.length ? (confirmedMonths.length === 1 ? confirmedMonths[0].month : `${confirmedMonths[0].month} ~ ${confirmedMonths[confirmedMonths.length - 1].month}`) : '')
+                : rollup?.confirmed_months?.length
                 ? (rollup.confirmed_months.length === 1 ? rollup.confirmed_months[0] : `${rollup.confirmed_months[0]} ~ ${rollup.confirmed_months[rollup.confirmed_months.length - 1]}`)
                 : (confirmedMonths.length > 0
                     ? (confirmedMonths.length === 1 ? confirmedMonths[0].month : `${confirmedMonths[0].month} ~ ${confirmedMonths[confirmedMonths.length - 1].month}`)
@@ -16877,7 +17236,9 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                 const isAllActive = currentPnlMonth === 'all';
                 let allProfitClass = 'text-slate-600';
                 let allProfitText = '';
-                if (sumAllProfit !== null) {
+                if (hasCloseGap) {
+                    allProfitText = '누적 이익 조회 불가';
+                } else if (sumAllProfit !== null) {
                     const isNeg = sumAllProfit < 0;
                     allProfitText = `누적 이익 ${(isNeg ? '-' : '+')}${fmtWon(Math.abs(sumAllProfit))}`;
                     allProfitClass = isNeg ? 'text-rose-600 font-bold' : 'text-emerald-600 font-bold';
@@ -16897,7 +17258,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                             <span class="font-bold text-slate-800">${allChipTitle}</span>
                             <span class="px-1.5 py-0.2 rounded text-[10px] bg-slate-100 text-slate-600 font-bold">누적</span>
                         </div>
-                        <div id="pnlMonthPill_all" class="text-sm font-black font-mono text-slate-900 mt-1">${fmtWon(sumAllRev)}</div>
+                        <div id="pnlMonthPill_all" class="text-sm font-black font-mono text-slate-900 mt-1">${sumAllRev == null ? '조회 불가' : fmtWon(sumAllRev)}</div>
                         <div id="pnlMonthSub_all" class="mt-0.5 text-[11px] font-mono ${allProfitClass}">${allProfitText}</div>
                     </button>
                 `;
@@ -16910,8 +17271,13 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                     const hasData = m.has_data !== false && (hasRev || hasProf);
                     
                     let statusBadgeClass = 'bg-emerald-100 text-emerald-800';
-                    let statusText = '정산확정';
-                    if (isProv) {
+                    let statusText = m.close_status === 'unavailable' ? '조회 오류' :
+                        m.close_status === 'rebuild_required' ? '재생성 필요' :
+                        m.close_status === 'confirmed' ? `확정(${(m.closed_at || '').slice(0, 10)})` :
+                        m.close_status === 'provisional' ? '잠정' : '정산확정';
+                    if (m.close_error_code) {
+                        statusBadgeClass = 'bg-amber-100 text-amber-800';
+                    } else if (isProv) {
                         statusBadgeClass = 'bg-amber-100 text-amber-800';
                         statusText = '임시집계';
                     } else if (!hasData) {
@@ -16951,6 +17317,25 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                 });
 
                 chipsContainer.innerHTML = chipsHtml;
+            }
+
+            const selectedCloseError = currentPnlMonth === 'all'
+                ? closeGapMonths[0]?.close_error_code
+                : sortedSeries.find(m => m.month === currentPnlMonth)?.close_error_code;
+            const pnlTab = document.getElementById('tabContent_pnl');
+            if (pnlTab && pnlTab.children) Array.from(pnlTab.children).forEach(child => {
+                if (!['pnlMonthChips', 'pnlCloseControls', 'pnlProvisionalAlert'].includes(child.id)) {
+                    child.style.display = selectedCloseError ? 'none' : '';
+                }
+            });
+            if (selectedCloseError) {
+                const alert = document.getElementById('pnlProvisionalAlert');
+                if (alert) alert.classList.remove('hidden');
+                setElText('pnlProvisionalAlertTitle', selectedCloseError === 'CLOSE_CANDIDATE_STALE' ? '결산 재생성 필요' : '확정 기록 조회 오류');
+                setElText('pnlProvisionalText', selectedCloseError === 'CLOSE_CANDIDATE_STALE'
+                    ? '확정 해제 후 새 결산 후보를 생성해야 합니다. 이 달의 이전 확정 금액은 현재 손익으로 표시하지 않습니다.'
+                    : '확정 기록을 읽지 못해 월 손익 금액을 표시할 수 없습니다. 매출·재고·현금흐름은 계속 볼 수 있습니다.');
+                return;
             }
 
             // 4. 현재 선택된 월 데이터 산출 (activeData)
@@ -17016,7 +17401,9 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                         const qtyUnitText = activeData.quantity_unit === 'option_sales' ? `옵션 판매수량 ${fmtNum(activeData.total_quantity || 0)}건` : `${fmtNum(activeData.total_quantity || 0)}건`;
                         const basisLabel = activeData.basis === 'coupang_sales_analysis' ? '쿠팡 판매분석(할인쿠폰 적용 전·결제/취소 기준)' : '잠정 운영매출';
 
-                        let bannerMsg = `${activeData.month}은 ${basisLabel} 기준(${qtyUnitText})으로 집계되었으며, 원가·실제 수수료·실물환산 규격이 미확정되어 정산 전 기여이익이 산출 불가 (미산출) 상태입니다.`;
+                        let bannerMsg = activeData.expense_policy_reason_codes?.includes('AGENCY_EXTRA_SETTLEMENT_MISSING')
+                            ? `${activeData.month} 체험리뷰·마케팅비 정산서 대기. 쿠팡 원자료 매출·광고·물류비는 반영되었으나 기여이익은 산출 불가입니다.`
+                            : `${activeData.month}은 ${basisLabel} 기준(${qtyUnitText})으로 집계되었으며, 원가·실제 수수료·실물환산 규격이 미확정되어 정산 전 기여이익이 산출 불가 (미산출) 상태입니다.`;
                         if (estText) {
                             bannerMsg += ` 과거 확정 정산의 비판매수수료율(${rateText})을 반영한 현실적 예상 기여이익은 ${estText} 수준입니다.`;
                         } else {
@@ -17038,9 +17425,10 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             }
 
             const rev = activeData.revenue;
-            const cost = (activeData.cost !== undefined && activeData.cost !== null) ? activeData.cost : (activeData.month === monthly.month ? monthly.cost : null);
-            const fees = (activeData.fees !== undefined && activeData.fees !== null) ? activeData.fees : (activeData.month === monthly.month ? monthly.fees : null);
-            const profit = (activeData.contribution_profit !== undefined && activeData.contribution_profit !== null) ? activeData.contribution_profit : ((activeData.profit !== undefined && activeData.profit !== null) ? activeData.profit : (activeData.month === monthly.month ? (monthly.contribution_profit !== undefined ? monthly.contribution_profit : monthly.profit) : null));
+            // 월 손익 행에 없는 값은 매출 탭(sales_profit.monthly) 값으로 채우지 않는다(산출 불가 유지)
+            const cost = activeData.cost ?? null;
+            const fees = activeData.fees ?? null;
+            const profit = activeData.contribution_profit ?? activeData.profit ?? null;
             const isNegativeProfit = profit != null && profit < 0;
 
             // 5. 핵심 손익 KPI 카드 5종 (0, 음수, null 및 쿠팡 잠정 vs 확정 순매출 범위 엄격 구분)
