@@ -5055,6 +5055,7 @@ HTML_TEMPLATE = r"""
         <!-- ============================================================= -->
         <section id="tabContent_sales" class="dashboard-tab-content space-y-3">
             <style>#tabContent_sales #salesDailyKpiRow,#tabContent_sales #s5LegacyDetail{display:none!important}#tabContent_sales #s5Trends,#tabContent_sales #salesTrendChartContainer{min-width:0;max-width:100%}#s5Trends{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;max-width:100%}#s5Trends>div{min-width:0;max-width:100%}#salesTrendChartContainer{width:100%;overflow:hidden}#salesTrendScroller{display:flex;gap:8px;width:100%;height:100%;overflow-x:auto;align-items:flex-end;padding-left:16px;padding-right:8px;box-sizing:border-box}#salesTrendScroller>[data-sales-date]{flex:1 0 44px;max-width:64px}#s5SalesAlert summary{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}#s5ProductDetails{max-width:100%}#s5ProductTableWrap{max-height:65vh;overflow:auto}#s5ProductTable thead th{position:sticky;top:0;z-index:1;background:#f8fafc}#s5ProductTable tbody tr{border-bottom:1px solid #e2e8f0}#s5ProductTable tbody td:not(:first-child){text-align:right;font-variant-numeric:tabular-nums}#s5ProductTable .s5-product-name{font-weight:700;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}#s5ProductCards{display:none}@media(max-width:639px){ #s5ProductTableWrap{display:none}#s5ProductCards{display:grid;gap:10px;padding:12px}#s5ProductCards article{border:1px solid #e2e8f0;border-radius:12px;padding:12px;background:#fff;min-width:0}#s5ProductCards h3{font-weight:700;line-height:1.4;overflow-wrap:anywhere}#s5ProductCards dl{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px}#s5ProductCards dt{font-size:11px;color:#64748b}#s5ProductCards dd{font-size:12px;font-variant-numeric:tabular-nums;margin:2px 0 0;overflow-wrap:anywhere}}</style>
+            <style>#salesTrendScroller button[aria-pressed="true"] .sales-trend-bar-fill,#salesTrendScroller button:focus-visible .sales-trend-bar-fill{box-shadow:inset 0 0 0 3px #0f172a}#salesTrendScroller button[aria-pressed="true"] .sales-trend-bar-fill>*{filter:brightness(.65)}</style>
             <details id="s5SalesAlert" class="hidden bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-900">
                 <summary class="cursor-pointer font-semibold"><span id="s5SalesAlertText">수집 상태 확인 필요</span> · 채널 상태와 진단 보기</summary>
                 <div id="s5SalesAlertBody" class="space-y-3 pt-3"></div>
@@ -9125,6 +9126,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                 const res = await fetch('/api/summary');
                 const data = await res.json();
                 currentSummaryData = data;
+                const firstMasterArrival = !allMasterData.length && Array.isArray(data.masters) && data.masters.length > 0;
                 allMasterData = data.masters || [];
                 if (data.settings) {
                     globalSettings = data.settings;
@@ -9279,7 +9281,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                 if (!isAnyModalOpen() && !activeResizeState) {
                     renderMasterTable();
                 }
-                if (activeMainTab === 'sales' && currentDashboardData) {
+                if (firstMasterArrival && activeMainTab === 'sales' && currentDashboardData) {
                     renderSalesTab(currentDashboardData);
                 }
                 const pdEl = document.getElementById('productDetailModal');
@@ -13194,6 +13196,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             } else {
                 try { sessionStorage.setItem('activeDashboardTab', tabId); } catch(e) {}
             }
+            activeMainTab = tabId;
 
             document.body.classList.toggle('inventory-tab-active', tabId === 'inventory');
             const tabs = ['sales', 'inventory', 'cashflow', 'pnl'];
@@ -15324,17 +15327,10 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
         function selectSalesTrendDate(day) {
             if (!/^\d{4}-\d{2}-\d{2}$/.test(day) ||!(renderSalesTab._trendDates || []).includes(day)) return;
             const previous = document.getElementById('salesTrendBar-' + renderSalesTab._trendDate);
-            if (previous) {
-                previous.style.outline = '';
-                previous.setAttribute('aria-pressed', 'false');
-            }
+            if (previous) previous.setAttribute('aria-pressed', 'false');
             renderSalesTab._trendDate = day;
             const selected = document.getElementById('salesTrendBar-' + day);
-            if (selected) {
-                selected.style.outline = '2px solid #0f172a';
-                selected.style.outlineOffset = '-2px';
-                selected.setAttribute('aria-pressed', 'true');
-            }
+            if (selected) selected.setAttribute('aria-pressed', 'true');
             renderSalesTrendDayDetail(day);
         }
 
@@ -16326,19 +16322,19 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                         const segments = stackedTrend && isPos && typeof salesTrendBarSegments === 'function' ? salesTrendBarSegments(t) : '';
 
                         return `
-                            <button type="button" class="flex-1 flex flex-col items-center group relative cursor-pointer" style="min-width:44px;${t.date === renderSalesTab._trendDate ? 'outline:2px solid #0f172a;outline-offset:-2px' : ''}" title="${escapeHtml(barTitle)}" aria-label="${escapeHtml(tooltipText)}" id="salesTrendBar-${escapeHtml(t.date || '')}" data-sales-date="${escapeHtml(t.date || '')}" data-sales-latest="${isLatest}" aria-pressed="${t.date === renderSalesTab._trendDate}" onclick="selectSalesTrendDate('${/^\d{4}-\d{2}-\d{2}$/.test(t.date || '') ? t.date : ''}')">
+                            <button type="button" class="flex-1 flex flex-col items-center group relative cursor-pointer focus:outline-none" style="min-width:44px" title="${escapeHtml(barTitle)}" aria-label="${escapeHtml(tooltipText)}" id="salesTrendBar-${escapeHtml(t.date || '')}" data-sales-date="${escapeHtml(t.date || '')}" data-sales-latest="${isLatest}" aria-pressed="${t.date === renderSalesTab._trendDate}" onclick="selectSalesTrendDate('${/^\d{4}-\d{2}-\d{2}$/.test(t.date || '') ? t.date : ''}')">
                                 ${topLabel}
                                 ${isCoupangMissing ? '<span class="text-[8px] leading-none text-slate-500 whitespace-nowrap tracking-tight">쿠팡 미포함</span>' : ''}
                                 <!-- 양수 막대 영역 (기준선 위) -->
                                 <div class="w-full h-24 flex items-end justify-center">
-                                    ${isPos ? `<div class="${isCoupangMissing ? 'bg-slate-300' : isLatest ? 'bg-violet-600' : chartBarColor} ${isLatest && (isCoupangMissing || segments) ? 'ring-2 ring-violet-600' : ''} w-full flex flex-col-reverse overflow-hidden rounded-t-sm transition-all group-hover:brightness-95" style="height: ${posHeightPct}%;">${segments}</div>` : ''}
+                                    ${isPos ? `<div class="sales-trend-bar-fill ${isCoupangMissing ? 'bg-slate-300' : isLatest ? 'bg-violet-600' : chartBarColor} ${isLatest && (isCoupangMissing || segments) ? 'ring-2 ring-violet-600' : ''} w-full flex flex-col-reverse overflow-hidden rounded-t-sm transition-all group-hover:brightness-95" style="height: ${posHeightPct}%;">${segments}</div>` : ''}
                                     ${!hasData ? `<div class="w-full h-full border-b border-dashed border-slate-200"></div>` : ''}
                                 </div>
                                 <!-- 기준선 (0선) -->
                                 <div class="w-full border-t border-slate-300"></div>
                                 <!-- 음수 막대 영역 (기준선 아래) -->
                                 <div class="w-full h-7 flex items-start justify-center">
-                                    ${isNeg ? `<div class="bg-rose-500 w-full rounded-b-sm transition-all group-hover:brightness-95" style="height: ${negHeightPct}%;"></div>` : ''}
+                                    ${isNeg ? `<div class="sales-trend-bar-fill bg-rose-500 w-full rounded-b-sm transition-all group-hover:brightness-95" style="height: ${negHeightPct}%;"></div>` : ''}
                                 </div>
                                 ${isNeg ? `<span class="text-[10px] font-mono font-bold text-rose-600 truncate">-${Math.abs(rev) >= 10000 ? Math.round(Math.abs(rev) / 10000) + '만' : fmtNum(Math.abs(rev))}</span>` : ''}
                                 <span class="text-[10px] font-mono text-slate-500 whitespace-nowrap">${dateShort}일</span>
