@@ -29,13 +29,31 @@ def validate_snapshots(data,allowed):
                     elif not isinstance(value,str) or len(value)>500:raise ValueError('invalid_inventory_text')
     return {name:copy.deepcopy(snapshots[name]) for name in metadata},copy.deepcopy(metadata)
 
+def known_codes_only(data,allowed):
+    """Drop item codes the web master does not know yet, so that a new product cannot reject the whole inventory.
+    Returns (data, {source: dropped count}). A source is left untouched (and so rejected by validate_snapshots) when its own item count
+    is inconsistent or when unknown codes outnumber known ones, which points to a wrong web master rather than to new products."""
+    snapshots=data.get('inventory_snapshots_v2');metadata=data.get('inventory_snapshot_status')
+    if not isinstance(snapshots,dict) or not isinstance(metadata,dict):return data,{}
+    snapshots,metadata,dropped=dict(snapshots),copy.deepcopy(metadata),{}
+    for name,meta in metadata.items():
+        items=snapshots.get(name)
+        if name not in ('gaemi','coupang') or not isinstance(items,dict) or not isinstance(meta,dict) or type(meta.get('owned_keys')) is not int or meta['owned_keys']!=len(items):continue
+        known={key:value for key,value in items.items() if key in set(allowed[name])}
+        unknown=len(items)-len(known)
+        if not unknown or unknown>len(known):continue
+        snapshots[name]=known;meta['owned_keys']=len(known);dropped[name]=unknown
+    return dict(data,inventory_snapshots_v2=snapshots,inventory_snapshot_status=metadata),dropped
+
 class InventoryBridge:
-    def __init__(self,ui,reader_provider):self.ui=ui;self.reader_provider=reader_provider;self.last_revision=None
+    def __init__(self,ui,reader_provider):self.ui=ui;self.reader_provider=reader_provider;self.last_revision=None;self.excluded=0
     def apply(self):
         reader=self.reader_provider();record=reader.resolve() if reader else None
         if record is None:return None
         try:
-            result=validate_snapshots(record.dashboard_data,self.ui.inventory_whitelist())
+            allowed=self.ui.inventory_whitelist()
+            data,dropped=known_codes_only(record.dashboard_data,allowed)
+            result=validate_snapshots(data,allowed)
             if result is None:return None
             snapshots,metadata=result
             with self.ui.data_lock:
@@ -45,7 +63,7 @@ class InventoryBridge:
                 for name,value in snapshots.items():self.ui.app_state[name+'_inventory']=value
                 self.ui.app_state['inventory_snapshot_status']=metadata
                 self.ui.app_state['inventory_generation_revision']=record.revision
-            self.last_revision=record.revision;return record.revision
+            self.last_revision=record.revision;self.excluded=sum(dropped.values());return record.revision
         except Exception:return None
 
 class InventoryMiddleware:
@@ -56,6 +74,8 @@ class InventoryMiddleware:
             try:revision=self.bridge.apply()
             except Exception:pass
         def respond(status,headers,exc_info=None):
-            if revision:headers=list(headers)+[('X-Inventory-Generation-Revision',revision)]
+            if revision:
+                headers=list(headers)+[('X-Inventory-Generation-Revision',revision)]
+                if self.bridge.excluded:headers.append(('X-Inventory-Excluded-Codes',str(self.bridge.excluded)))
             return start_response(status,headers,exc_info)
         return self.application(environ,respond)

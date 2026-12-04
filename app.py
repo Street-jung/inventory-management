@@ -6826,7 +6826,7 @@ HTML_TEMPLATE = r"""
     </div>
 
     <!-- 2. 단품 마스터 생성 / 수정 모달 -->
-    <div id="editProductModal" class="hidden fixed inset-0 z-[100] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+    <div id="editProductModal" class="hidden fixed inset-0 z-[101] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
         <div class="bg-white rounded-2xl shadow-xl border border-slate-200 w-full max-w-3xl flex flex-col max-h-[92vh] overflow-hidden">
             <div class="bg-white border-b border-slate-200 px-5 py-3.5 flex items-center justify-between shrink-0">
                 <div class="flex items-center space-x-2">
