@@ -20006,8 +20006,15 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             loadDashboardData(false);
         });
 
-        setInterval(fetchSummary, 3000);
-        fetchSummary();
+        // 앞선 주기 요청이 끝나기 전에는 다음 요청을 보내지 않는다(60초 넘게 멈추면 다시 시도).
+        let summaryPollSince = 0;
+        function pollSummary() {
+            if (Date.now() - summaryPollSince < 60000) return;
+            const since = summaryPollSince = Date.now();
+            fetchSummary().finally(() => { if (summaryPollSince === since) summaryPollSince = 0; });
+        }
+        setInterval(pollSummary, 3000);
+        pollSummary();
         setInterval(() => {
             loadDashboardData(false);
         }, 30000);
