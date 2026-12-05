@@ -17292,6 +17292,9 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                             const provNote = isProv ? ' (정산전 임시)' : '';
                             subText = `이익 ${(m.profit >= 0 ? '+' : '')}${fmtWon(m.profit)} (${mMargin})${provNote}`;
                             subClass = isNeg ? 'text-rose-600 font-bold' : (isProv ? 'text-slate-700' : 'text-emerald-600 font-bold');
+                        } else if (m.interim?.profit != null) {
+                            subText = `잠정 이익 ${(m.interim.profit >= 0 ? '+' : '')}${fmtWon(m.interim.profit)} · 미기입 ${m.interim.missing.length}건`;
+                            subClass = m.interim.profit < 0 ? 'text-rose-600 font-bold' : 'text-amber-700 font-bold';
                         } else {
                             subText = isProv ? '이익 미산출 (정산전)' : '이익 미산출';
                             subClass = 'text-slate-400 font-medium';
@@ -17424,9 +17427,14 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
 
             const rev = activeData.revenue;
             // 월 손익 행에 없는 값은 매출 탭(sales_profit.monthly) 값으로 채우지 않는다(산출 불가 유지)
-            const cost = activeData.cost ?? null;
-            const fees = activeData.fees ?? null;
-            const profit = activeData.contribution_profit ?? activeData.profit ?? null;
+            // 끝난 달의 미확정 손익은 서버가 계산한 interim(지금까지 취합된 자료)만 '잠정'으로 보여 준다
+            const interim = (activeData.contribution_profit ?? activeData.profit ?? null) == null && activeData.interim?.profit != null ? activeData.interim : null;
+            const cost = interim ? interim.cost : (activeData.cost ?? null);
+            const fees = interim ? interim.fees : (activeData.fees ?? null);
+            const profit = interim ? interim.profit : (activeData.contribution_profit ?? activeData.profit ?? null);
+            const missingText = (activeData.interim?.missing || []).map(item => item.label
+                + (item.amount != null ? ` ${fmtWon(item.amount)}` : '')
+                + (item.previous_amount != null ? ` (참고: ${Number(item.previous_month.slice(5))}월 ${fmtWon(item.previous_amount)})` : ''));
             const isNegativeProfit = profit != null && profit < 0;
 
             // 5. 핵심 손익 KPI 카드 5종 (0, 음수, null 및 쿠팡 잠정 vs 확정 순매출 범위 엄격 구분)
@@ -17606,6 +17614,34 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                         ? 'w-6 h-6 rounded-md bg-rose-50 text-rose-600 flex items-center justify-center'
                         : 'w-6 h-6 rounded-md bg-slate-100 text-slate-700 flex items-center justify-center';
                 }
+            }
+
+            if (missingText.length && alertBanner) {
+                alertBanner.classList.remove('hidden');
+                setElText('pnlProvisionalAlertTitle', `${activeData.month} 잠정 손익 · 미기입 ${missingText.length}건`);
+                setElText('pnlProvisionalText', (interim
+                    ? `지금까지 취합된 자료로 계산한 잠정 기여이익은 ${fmtWon(interim.profit)}입니다. 아래 항목은 반영되지 않았거나 확인이 필요해 확정 시 금액이 달라집니다.`
+                    : '아래 항목이 아직 기입되지 않아 확정 시 금액이 달라질 수 있습니다.')
+                    + '\n' + missingText.map(text => `• ${text}`).join('\n'));
+            }
+            const pnlTextEl = document.getElementById('pnlProvisionalText');
+            if (pnlTextEl && pnlTextEl.style) pnlTextEl.style.whiteSpace = missingText.length ? 'pre-line' : '';
+            if (interim) {
+                if (profDesc) {
+                    profDesc.innerText = `잠정 · 미기입 ${missingText.length}건 미반영`;
+                    profDesc.className = 'text-[11px] font-semibold text-amber-700 mt-0.5';
+                }
+                if (marginBadge) marginBadge.innerText = `잠정 ${marginPct}`;
+                if (forecastTitleEl) forecastTitleEl.innerText = `${activeData.month} 미기입 비용`;
+                if (forecastBadgeEl) {
+                    forecastBadgeEl.innerText = '확인 필요';
+                    forecastBadgeEl.className = 'px-1.5 py-0.2 rounded text-[11px] font-bold bg-amber-100 text-amber-800';
+                }
+                if (forecastProfEl) {
+                    forecastProfEl.innerText = `${missingText.length}건`;
+                    forecastProfEl.className = 'text-lg sm:text-xl font-black font-mono text-amber-700';
+                }
+                if (forecastDescEl) forecastDescEl.innerText = '위 안내에 항목 표시';
             }
 
             // 원가 미매칭 배너
