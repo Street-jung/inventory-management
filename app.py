@@ -17268,7 +17268,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                     const hasProf = m.profit !== undefined && m.profit !== null;
                     const hasData = m.has_data !== false && (hasRev || hasProf);
                     
-                    let statusBadgeClass = 'bg-emerald-100 text-emerald-800';
+                    let statusBadgeClass = m.close_status === 'provisional' ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-800';
                     let statusText = m.close_status === 'unavailable' ? '조회 오류' :
                         m.close_status === 'rebuild_required' ? '재생성 필요' :
                         m.close_status === 'confirmed' ? `확정(${(m.closed_at || '').slice(0, 10)})` :
@@ -17597,10 +17597,10 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                 }
                 if (forecastIconWrap) forecastIconWrap.className = 'w-6 h-6 rounded-md bg-emerald-100 text-emerald-700 flex items-center justify-center';
             } else {
-                if (forecastTitleEl) forecastTitleEl.innerText = `${activeData.month} 정산 마감 실적`;
+                if (forecastTitleEl) forecastTitleEl.innerText = `${activeData.month} ${isUnconfirmedClose ? '결산 전' : '정산 마감'} 실적`;
                 if (forecastBadgeEl) {
-                    forecastBadgeEl.innerText = '확정';
-                    forecastBadgeEl.className = 'px-1.5 py-0.2 rounded text-[11px] font-bold bg-slate-100 text-slate-700';
+                    forecastBadgeEl.innerText = isUnconfirmedClose ? '확정 전' : '확정';
+                    forecastBadgeEl.className = 'px-1.5 py-0.2 rounded text-[11px] font-bold ' + (isUnconfirmedClose ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-700');
                 }
                 if (forecastProfEl) {
                     forecastProfEl.innerText = profit != null ? fmtWon(profit) : '산출 불가';
@@ -17608,7 +17608,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                         ? 'text-lg sm:text-xl font-black font-mono text-rose-600'
                         : 'text-lg sm:text-xl font-black font-mono text-slate-900';
                 }
-                if (forecastDescEl) forecastDescEl.innerText = `${activeData.month} 정산 완료`;
+                if (forecastDescEl) forecastDescEl.innerText = isUnconfirmedClose ? '결산 확정 전 · 확정하면 금액이 고정됩니다' : `${activeData.month} 정산 완료`;
                 if (forecastIconWrap) {
                     forecastIconWrap.className = isNegativeProfit
                         ? 'w-6 h-6 rounded-md bg-rose-50 text-rose-600 flex items-center justify-center'
