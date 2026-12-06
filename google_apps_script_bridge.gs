@@ -22,6 +22,7 @@ const DB_FOLDER_NAME = "일쩜오도_재고현황_DB";
 const DB_FILE_NAME = "iljeomodo_inventory_db.json";
 const SETTLEMENT_DUE_FILE_NAME = "iljeomodo_settlement_due_dates.json";
 const SETTLEMENT_BUNDLE_FILE_NAME = "iljeomodo_settlement_bundle_confirmations.json";
+const FOOD_CLASSIFICATION_FILE_NAME = "iljeomodo_food_classification.json";
 const PNL_CLOSE_PREFIX = "iljeomodo_pnl_close_";
 const PNL_CLOSE_MAX_REQUEST = 4 * 1024 * 1024;
 const PNL_CLOSE_MAX_XLSX = 2 * 1024 * 1024;
@@ -60,6 +61,9 @@ function doPost(e) {
     }
     if (action === "settlement_bundle_load" || action === "settlement_bundle_save") {
       return jsonResponse(handleSettlementBundle(action, body.payload || {}));
+    }
+    if (action === "food_classification_load" || action === "food_classification_save") {
+      return jsonResponse(handleFoodClassification(action, body.payload || {}));
     }
     if (action === 'pnl_close_load' || action === 'pnl_close_append' ||
         action === 'pnl_close_overview' || action === 'pnl_close_get') {
@@ -184,6 +188,29 @@ function handleSettlementBundle(action, payload) {
   if (file) file.setContent(content);
   else folder.createFile(Utilities.newBlob(content, 'application/json', SETTLEMENT_BUNDLE_FILE_NAME));
   return { success: true, confirmations: confirmations };
+}
+
+function handleFoodClassification(action, payload) {
+  var folder = findOrCreateFolder();
+  var files = folder.getFilesByName(FOOD_CLASSIFICATION_FILE_NAME);
+  var file = files.hasNext() ? files.next() : null;
+  var decisions = file ? JSON.parse(file.getBlob().getDataAsString('UTF-8')) : {};
+  if (!decisions || typeof decisions !== 'object' || Array.isArray(decisions)) throw new Error('Invalid food classification document');
+  if (action === 'food_classification_load') return {success:true, decisions:decisions};
+  var key = String(payload.key || '');
+  var status = String(payload.food_status || '');
+  var category = String(payload.category || '').trim();
+  if (!/^(party:[^:]{1,200}|bank:[0-9a-f]{24})$/.test(key) ||
+      (status && status !== '식품부문 포함' && status !== '식품부문 제외') ||
+      (status === '식품부문 포함' && !category) || category.length > 120) {
+    return {success:false, error:'Invalid food classification'};
+  }
+  if (status) decisions[key] = {food_status:status, category:status === '식품부문 포함' ? category : ''};
+  else delete decisions[key];
+  var content = JSON.stringify(decisions);
+  if (file) file.setContent(content);
+  else folder.createFile(Utilities.newBlob(content, 'application/json', FOOD_CLASSIFICATION_FILE_NAME));
+  return {success:true, decisions:decisions};
 }
 
 function handlePnlClose(action, payload, startedAt) {

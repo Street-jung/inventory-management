@@ -4591,6 +4591,45 @@ def settlement_due_dates():
         return jsonify(success=False, code='SETTLEMENT_DUE_LOAD_FAILED'), 503
 
 
+@app.route('/api/food-classifications', methods=['GET'])
+def food_classifications():
+    try:
+        result = _call_gas_bridge('food_classification_load', retries=0)
+        if not result.get('success') or not isinstance(result.get('decisions'), dict):
+            raise ValueError('invalid response')
+        return jsonify(success=True, decisions=result['decisions'])
+    except Exception:
+        return jsonify(success=False, code='FOOD_CLASSIFICATION_LOAD_FAILED'), 503
+
+
+@app.route('/api/admin/food-classification', methods=['POST'])
+@require_admin
+def save_food_classification():
+    body = request.get_json(silent=True) or {}
+    scope, identifier = body.get('scope'), body.get('identifier')
+    status, category = body.get('food_status'), body.get('category')
+    if (scope not in ('party', 'bank') or not isinstance(identifier, str) or not identifier.strip()
+            or not isinstance(status, str) or not isinstance(category, str)
+            or status not in ('', '식품부문 포함', '식품부문 제외')
+            or (status == '식품부문 포함' and not category.strip()) or len(category) > 120
+            or (scope == 'bank' and not re.fullmatch(r'[0-9a-f]{24}', identifier))
+            or (scope == 'party' and (len(identifier) > 200 or ':' in identifier))):
+        return jsonify(success=False, code='FOOD_CLASSIFICATION_INVALID'), 400
+    identifier = re.sub(r'\s+|주식회사|\(주\)|㈜', '', identifier).casefold() if scope == 'party' else identifier
+    if not identifier:
+        return jsonify(success=False, code='FOOD_CLASSIFICATION_INVALID'), 400
+    key = scope + ':' + identifier
+    try:
+        result = _call_gas_bridge('food_classification_save',
+                                  payload={'key': key, 'food_status': status,
+                                           'category': category.strip() if status == '식품부문 포함' else ''}, retries=0)
+        if not result.get('success') or not isinstance(result.get('decisions'), dict):
+            raise ValueError('invalid response')
+        return jsonify(success=True, decisions=result['decisions'])
+    except Exception:
+        return jsonify(success=False, code='FOOD_CLASSIFICATION_SAVE_FAILED'), 503
+
+
 @app.route('/api/admin/settlement-due-date', methods=['POST'])
 @require_admin
 def save_settlement_due_date():
@@ -5755,8 +5794,8 @@ HTML_TEMPLATE = r"""
                     </div>
                     <span class="text-slate-200 hidden sm:inline">|</span>
                     <div class="flex items-center space-x-1.5">
-                        <span class="text-slate-500">미분류 내역</span>
-                        <span id="cfUnclassifiedCount" class="font-bold font-mono text-slate-900 text-sm">0건</span>
+                        <button type="button" onclick="openFoodReview('bank')" class="text-amber-700 underline">미분류 <span id="cfUnclassifiedCount" class="font-bold font-mono">0건</span></button>
+                        <button type="button" onclick="openFoodReview('invoice')" class="text-amber-700 underline">미분류 계산서 <span id="cfInvoiceUnclassifiedCount" class="font-bold font-mono">0건</span></button>
                         <span id="cfUnclassWarningBadge" class="hidden px-1.5 py-0.2 rounded text-[11px] font-bold bg-amber-500 text-white">확인 필요</span>
                     </div>
                 </div>
@@ -5769,6 +5808,15 @@ HTML_TEMPLATE = r"""
                     </span>
                 </div>
                 <span id="cashflowReportPeriod" class="text-[11px] text-slate-400">하나은행 기업뱅킹 내역 기준</span>
+            </div>
+
+            <div id="foodReviewPanel" class="hidden rounded-xl border border-amber-200 bg-white p-3 min-w-0">
+                <div class="flex justify-between gap-2"><strong id="foodReviewTitle" class="text-sm">미분류</strong><button type="button" onclick="closeFoodReview()" aria-label="닫기">✕</button></div>
+                <p class="text-xs text-slate-500">게시된 은행·계산서 전체 기간 · 저장한 분류는 다음 08:30 계산에 반영됩니다.</p>
+                <p id="foodReviewConnection" class="text-xs text-amber-700"></p>
+                <p id="foodReviewStatus" class="text-xs text-amber-700"></p>
+                <div id="foodReviewRows" class="space-y-2 mt-2 min-w-0"></div>
+                <div id="foodReviewSaved" class="space-y-1 mt-3 min-w-0"></div>
             </div>
 
             <!-- 3. 자금 용도별 카테고리 필터 칩 6개 (건수 + 금액 합계 동시 표시) -->
@@ -16896,6 +16944,100 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                 }).join('')}</tbody></table>`;
         }
 
+        let foodReviewKind = null;
+        let foodReviewDecisions = {};
+        let foodReviewPending = false;
+        async function openFoodReview(kind) {
+            foodReviewKind = kind;
+            const panel = document.getElementById('foodReviewPanel');
+            panel.classList.remove('hidden');
+            renderFoodReview();
+            panel.scrollIntoView({behavior:'smooth', block:'start'});
+            try {
+                const response = await fetch('/api/food-classifications', {cache:'no-store'});
+                const data = await response.json();
+                if (!response.ok || !data.success) throw new Error('load');
+                foodReviewDecisions = data.decisions || {};
+                renderFoodReview();
+            } catch (error) {
+                document.getElementById('foodReviewStatus').textContent = '분류 저장소 연결 실패 · 변경은 저장할 수 없습니다.';
+            }
+        }
+        function closeFoodReview() {
+            foodReviewKind = null;
+            document.getElementById('foodReviewPanel').classList.add('hidden');
+        }
+        function foodReviewItems() {
+            const data = currentDashboardData || {};
+            return foodReviewKind === 'bank' ? ((data.unclassified || {}).transactions || []) :
+                ((data.settlements || {}).invoice_unclassified || []);
+        }
+        function renderFoodReview() {
+            if (!foodReviewKind) return;
+            const rows = foodReviewItems();
+            const connected = ((currentDashboardData || {}).metadata || {}).food_classification_status === 'FOOD_CLASSIFICATION_CONNECTED';
+            document.getElementById('foodReviewConnection').textContent = connected ? '' : 'PC 계산 미연결';
+            document.getElementById('foodReviewTitle').textContent =
+                (foodReviewKind === 'bank' ? '미분류 은행 거래 ' + rows.length :
+                    '미분류 계산서 ' + ((currentDashboardData.settlements || {}).invoice_unclassified_count || 0)) + '건';
+            document.getElementById('foodReviewStatus').textContent = foodReviewPending ? '분류 저장됨 · 08:30 반영 대기' : '';
+            document.getElementById('foodReviewRows').innerHTML = rows.length ? rows.map((row, index) => {
+                const amount = foodReviewKind === 'bank' ?
+                    (Number(row.deposit_amount) ? '+' + fmtWon(row.deposit_amount) : '-' + fmtWon(row.withdrawal_amount)) :
+                    fmtWon(row.total_amount);
+                const scope = foodReviewKind === 'bank' ? '은행 1건 또는 거래처 전체' : '거래처 전체';
+                return `<div class="rounded-lg border p-2 text-xs min-w-0 break-words">
+                    <div class="font-semibold">${escapeHtml(row.customer || '')} · ${escapeHtml(row.date || (row.issue_dates || []).join(', ') || '')} · ${escapeHtml(amount)}</div>
+                    <div class="text-slate-500">${escapeHtml(foodReviewKind === 'bank' ? (row.description || row.reason || '') : (row.kind || '') + ' ' + row.count + '건')} · ${scope}</div>
+                    ${isAdminMode ? `<div class="flex flex-wrap gap-1 mt-2 items-center">
+                        <select data-food-scope="${index}" class="border rounded p-1 max-w-full"><option value="party">거래처 전체</option>${foodReviewKind === 'bank' ? '<option value="bank">은행 거래 1건</option>' : ''}</select>
+                        <input data-food-purpose="${index}" placeholder="식품 용도 (포함 시 필수)" maxlength="120" class="border rounded p-1 min-w-0 flex-1">
+                        <button type="button" class="border rounded p-1" onclick="saveFoodReview(${index},'식품부문 포함')">식품 포함</button>
+                        <button type="button" class="border rounded p-1" onclick="saveFoodReview(${index},'식품부문 제외')">제외</button>
+                        <button type="button" class="border rounded p-1" onclick="saveFoodReview(${index},'')">취소</button></div>` : ''}
+                    </div>`;
+            }).join('') : '<p class="text-slate-500">미분류 항목이 없습니다.</p>';
+            const saved = Object.entries(foodReviewDecisions);
+            document.getElementById('foodReviewSaved').innerHTML = saved.length ?
+                '<strong class="text-xs">저장된 분류 · 취소 가능</strong>' + saved.map(([key, value], index) =>
+                    `<div class="text-xs border rounded p-1 min-w-0 break-words">${escapeHtml(key.startsWith('party:') ? '거래처 ' + key.slice(6) : '은행 1건 ' + key.slice(5))} · ${escapeHtml(value.food_status || '')} ${escapeHtml(value.category || '')}
+                    ${isAdminMode ? `<button type="button" class="ml-1 underline text-indigo-700" onclick="cancelSavedFoodRule(${index})">취소</button>` : ''}</div>`).join('') : '';
+        }
+        async function cancelSavedFoodRule(index) {
+            const entry = Object.entries(foodReviewDecisions)[index];
+            if (!isAdminMode || !entry) return;
+            const [scope, identifier] = [entry[0].slice(0, entry[0].indexOf(':')), entry[0].slice(entry[0].indexOf(':') + 1)];
+            try {
+                const response = await adminFetch('/api/admin/food-classification', {method:'POST',
+                    body:JSON.stringify({scope, identifier, food_status:'', category:''})});
+                const data = await response.json();
+                if (!response.ok || !data.success) throw new Error('cancel');
+                foodReviewDecisions = data.decisions;
+                foodReviewPending = true;
+                renderFoodReview();
+                notifyUser('Drive 분류 취소 완료 · 08:30 반영 대기', 'success');
+            } catch (error) { notifyUser('분류 취소에 실패했습니다.', 'error'); }
+        }
+        async function saveFoodReview(index, status) {
+            const row = foodReviewItems()[index];
+            if (!isAdminMode || !row) return;
+            const scope = document.querySelector(`[data-food-scope="${index}"]`).value;
+            const category = document.querySelector(`[data-food-purpose="${index}"]`).value.trim();
+            if (status === '식품부문 포함' && !category) {
+                notifyUser('식품 포함 용도를 입력해주세요.', 'error'); return;
+            }
+            try {
+                const response = await adminFetch('/api/admin/food-classification', {method:'POST',
+                    body:JSON.stringify({scope, identifier:scope === 'bank' ? row.transaction_id : row.customer,
+                        food_status:status, category})});
+                const data = await response.json();
+                if (!response.ok || !data.success) throw new Error('save');
+                foodReviewDecisions = data.decisions;
+                foodReviewPending = true;
+                renderFoodReview();
+                notifyUser('Drive 저장 완료 · 08:30 반영 대기', 'success');
+            } catch (error) { notifyUser('분류 저장에 실패했습니다.', 'error'); }
+        }
         function renderCashFlowTab(d, autoStatus = null) {
             if (!d) return;
             renderWeeklyUploadStatusRow(d);
@@ -17007,6 +17149,9 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
 
             const unclassCountEl = document.getElementById('cfUnclassifiedCount');
             if (unclassCountEl) unclassCountEl.innerText = fmtNum(unclassCount) + '건';
+            const invoiceCountEl = document.getElementById('cfInvoiceUnclassifiedCount');
+            if (invoiceCountEl) invoiceCountEl.innerText = fmtNum((d.settlements || {}).invoice_unclassified_count || 0) + '건';
+            renderFoodReview();
 
             const unclassBadge = document.getElementById('cfUnclassWarningBadge');
             if (unclassBadge) {
