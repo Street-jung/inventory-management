@@ -5812,7 +5812,7 @@ HTML_TEMPLATE = r"""
 
             <div id="foodReviewPanel" class="hidden rounded-xl border border-amber-200 bg-white p-3 min-w-0">
                 <div class="flex justify-between gap-2"><strong id="foodReviewTitle" class="text-sm">미분류</strong><button type="button" onclick="closeFoodReview()" aria-label="닫기">✕</button></div>
-                <p class="text-xs text-slate-500">게시된 은행·계산서 전체 기간 · 저장한 분류는 다음 08:30 계산에 반영됩니다.</p>
+                <p class="text-xs text-slate-500">게시된 은행·계산서 전체 기간 · 목록과 건수는 저장 즉시, 금액·정산표는 다음 08:30 계산에 반영됩니다.</p>
                 <p id="foodReviewConnection" class="text-xs text-amber-700"></p>
                 <p id="foodReviewStatus" class="text-xs text-amber-700"></p>
                 <div id="foodReviewRows" class="space-y-2 mt-2 min-w-0"></div>
@@ -13506,7 +13506,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                 renderBottomSourceStatusBadges(currentSummaryData, data);
 
                 // 미분류 배지 표시 (탭 버튼)
-                const unclassCount = data.unclassified ? (data.unclassified.count || 0) : 0;
+                const unclassCount = foodReviewCounts(data).bank;
                 const tabBadge = document.getElementById('tabBadgeUnclassified');
                 if (tabBadge) {
                     if (unclassCount > 0) {
@@ -16910,7 +16910,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                 settlements.settlement_due_status === 'SETTLEMENT_DUE_STALE' ? '약정일 이전 사본 사용' : '';
             const bundleNotice = settlements.settlement_bundle_status === 'SETTLEMENT_BUNDLE_UNCONNECTED' ? '묶음 확정 미연결' :
                 settlements.settlement_bundle_status === 'SETTLEMENT_BUNDLE_STALE' ? '묶음 확정 이전 사본 사용' : '';
-            const reviewCount = settlements.invoice_unclassified_count || 0;
+            const reviewCount = foodReviewCounts(d).invoice;
             const notice = `<p class="px-2 py-1 text-xs text-amber-800">${[dueNotice, bundleNotice, reviewCount ? `미분류 계산서 ${reviewCount}건 확인필요` : ''].filter(Boolean).join(' · ')}</p>`;
             if (currentCashflowMonth !== 'all') rows = rows.filter(row => String(row.issue_date || '').startsWith(currentCashflowMonth));
             if (badge) badge.innerText = rows.length + '건';
@@ -16946,22 +16946,66 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
 
         let foodReviewKind = null;
         let foodReviewDecisions = {};
-        let foodReviewPending = false;
+        let foodReviewLoadState = null;
+        function normalizeFoodParty(name) {
+            return String(name || '').replace(/\s+|주식회사|\(주\)|㈜/g, '').toLowerCase();
+        }
+        function foodDecisionFor(row, kind) {
+            return (kind === 'bank' && foodReviewDecisions['bank:' + row.transaction_id]) ||
+                foodReviewDecisions['party:' + normalizeFoodParty(row.customer)] || null;
+        }
+        // 저장한 분류는 목록·건수에 바로 반영한다. 금액·정산표는 08:30 PC 계산이 갱신한다.
+        function foodReviewCounts(data) {
+            const bankRows = ((data || {}).unclassified || {}).transactions || [];
+            const invoiceRows = ((data || {}).settlements || {}).invoice_unclassified || [];
+            const bankDone = bankRows.filter(row => foodDecisionFor(row, 'bank'));
+            const invoiceDone = invoiceRows.filter(row => foodDecisionFor(row, 'invoice'));
+            const sum = rows => rows.reduce((total, row) => total + (Number(row.count) || 0), 0);
+            const included = row => foodDecisionFor(row, 'bank').food_status === '식품부문 포함';
+            const invoiceIncluded = row => foodDecisionFor(row, 'invoice').food_status === '식품부문 포함';
+            return {
+                bank: Math.max(0, (((data || {}).unclassified || {}).count || 0) - bankDone.length),
+                invoice: Math.max(0, (((data || {}).settlements || {}).invoice_unclassified_count || 0) - sum(invoiceDone)),
+                done: bankDone.length + sum(invoiceDone),
+                included: bankDone.filter(included).length + sum(invoiceDone.filter(invoiceIncluded))
+            };
+        }
+        function applyFoodCounts() {
+            const data = currentDashboardData;
+            if (!data) return;
+            const counts = foodReviewCounts(data);
+            const bankEl = document.getElementById('cfUnclassifiedCount');
+            if (bankEl) bankEl.innerText = fmtNum(counts.bank) + '건';
+            const invoiceEl = document.getElementById('cfInvoiceUnclassifiedCount');
+            if (invoiceEl) invoiceEl.innerText = fmtNum(counts.invoice) + '건';
+            const warning = document.getElementById('cfUnclassWarningBadge');
+            if (warning) warning.classList.toggle('hidden', !counts.bank);
+            const tabBadge = document.getElementById('tabBadgeUnclassified');
+            if (tabBadge) {
+                tabBadge.innerText = String(counts.bank);
+                tabBadge.classList.toggle('hidden', !counts.bank);
+            }
+            renderSettlementTable(data);
+            renderFoodReview();
+        }
+        async function loadFoodDecisions() {
+            foodReviewLoadState = 'loading';
+            try {
+                const response = await fetch('/api/food-classifications', {cache:'no-store'});
+                const data = await response.json();
+                if (!response.ok || !data.success) throw new Error('load');
+                foodReviewDecisions = data.decisions || {};
+                foodReviewLoadState = 'ok';
+            } catch (error) { foodReviewLoadState = 'failed'; }
+            applyFoodCounts();
+        }
         async function openFoodReview(kind) {
             foodReviewKind = kind;
             const panel = document.getElementById('foodReviewPanel');
             panel.classList.remove('hidden');
             renderFoodReview();
             panel.scrollIntoView({behavior:'smooth', block:'start'});
-            try {
-                const response = await fetch('/api/food-classifications', {cache:'no-store'});
-                const data = await response.json();
-                if (!response.ok || !data.success) throw new Error('load');
-                foodReviewDecisions = data.decisions || {};
-                renderFoodReview();
-            } catch (error) {
-                document.getElementById('foodReviewStatus').textContent = '분류 저장소 연결 실패 · 변경은 저장할 수 없습니다.';
-            }
+            await loadFoodDecisions();
         }
         function closeFoodReview() {
             foodReviewKind = null;
@@ -16969,18 +17013,22 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
         }
         function foodReviewItems() {
             const data = currentDashboardData || {};
-            return foodReviewKind === 'bank' ? ((data.unclassified || {}).transactions || []) :
+            const rows = foodReviewKind === 'bank' ? ((data.unclassified || {}).transactions || []) :
                 ((data.settlements || {}).invoice_unclassified || []);
+            return rows.filter(row => !foodDecisionFor(row, foodReviewKind));
         }
         function renderFoodReview() {
             if (!foodReviewKind) return;
             const rows = foodReviewItems();
             const connected = ((currentDashboardData || {}).metadata || {}).food_classification_status === 'FOOD_CLASSIFICATION_CONNECTED';
             document.getElementById('foodReviewConnection').textContent = connected ? '' : 'PC 계산 미연결';
+            const counts = foodReviewCounts(currentDashboardData);
             document.getElementById('foodReviewTitle').textContent =
-                (foodReviewKind === 'bank' ? '미분류 은행 거래 ' + rows.length :
-                    '미분류 계산서 ' + ((currentDashboardData.settlements || {}).invoice_unclassified_count || 0)) + '건';
-            document.getElementById('foodReviewStatus').textContent = foodReviewPending ? '분류 저장됨 · 08:30 반영 대기' : '';
+                (foodReviewKind === 'bank' ? '미분류 은행 거래 ' + counts.bank : '미분류 계산서 ' + counts.invoice) + '건';
+            document.getElementById('foodReviewStatus').textContent =
+                foodReviewLoadState === 'failed' ? '분류 저장소 연결 실패 · 변경은 저장할 수 없습니다.' :
+                [counts.done ? `저장한 분류 ${counts.done}건은 목록에서 정리했습니다.` : '',
+                    counts.included ? `식품 포함 ${counts.included}건의 금액·정산표는 다음 08:30 계산 후 갱신됩니다.` : ''].filter(Boolean).join(' ');
             document.getElementById('foodReviewRows').innerHTML = rows.length ? rows.map((row, index) => {
                 const amount = foodReviewKind === 'bank' ?
                     (Number(row.deposit_amount) ? '+' + fmtWon(row.deposit_amount) : '-' + fmtWon(row.withdrawal_amount)) :
@@ -17013,9 +17061,9 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                 const data = await response.json();
                 if (!response.ok || !data.success) throw new Error('cancel');
                 foodReviewDecisions = data.decisions;
-                foodReviewPending = true;
-                renderFoodReview();
-                notifyUser('Drive 분류 취소 완료 · 08:30 반영 대기', 'success');
+                foodReviewLoadState = 'ok';
+                applyFoodCounts();
+                notifyUser('분류를 취소했습니다. 이미 계산에 반영된 항목은 다음 08:30 이후 목록에 돌아옵니다.', 'success');
             } catch (error) { notifyUser('분류 취소에 실패했습니다.', 'error'); }
         }
         async function saveFoodReview(index, status) {
@@ -17033,9 +17081,9 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                 const data = await response.json();
                 if (!response.ok || !data.success) throw new Error('save');
                 foodReviewDecisions = data.decisions;
-                foodReviewPending = true;
-                renderFoodReview();
-                notifyUser('Drive 저장 완료 · 08:30 반영 대기', 'success');
+                foodReviewLoadState = 'ok';
+                applyFoodCounts();
+                notifyUser('분류를 저장하고 목록에 반영했습니다.', 'success');
             } catch (error) { notifyUser('분류 저장에 실패했습니다.', 'error'); }
         }
         function renderCashFlowTab(d, autoStatus = null) {
@@ -17147,17 +17195,8 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                 netTotalEl.className = (netTotal >= 0) ? 'font-bold font-mono text-emerald-600 text-sm' : 'font-bold font-mono text-rose-600 text-sm';
             }
 
-            const unclassCountEl = document.getElementById('cfUnclassifiedCount');
-            if (unclassCountEl) unclassCountEl.innerText = fmtNum(unclassCount) + '건';
-            const invoiceCountEl = document.getElementById('cfInvoiceUnclassifiedCount');
-            if (invoiceCountEl) invoiceCountEl.innerText = fmtNum((d.settlements || {}).invoice_unclassified_count || 0) + '건';
-            renderFoodReview();
-
-            const unclassBadge = document.getElementById('cfUnclassWarningBadge');
-            if (unclassBadge) {
-                if (unclassCount > 0) unclassBadge.classList.remove('hidden');
-                else unclassBadge.classList.add('hidden');
-            }
+            applyFoodCounts();
+            if (foodReviewLoadState === null) loadFoodDecisions();
 
             // 4. 자금 용도별 6개 카테고리 필터 칩 (건수 + 금액 동시 집계)
             const catStats = {
