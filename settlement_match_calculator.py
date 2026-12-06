@@ -93,6 +93,9 @@ def invoice_ledger(bank, sales, purchases, rules, as_of, due_dates=None, bundle_
 
     sales = select(sales, 'deposit_amount')
     purchases = select(purchases, 'withdrawal_amount')
+    prepaid_parties = {party_key(name, rules) for name in rules.get('prepaid_topup_vendors', [])}
+    prepaid_invoices = {row['invoice_id'] for row in purchases if party_key(row['customer'], rules) in prepaid_parties}
+    topups = {row['transaction_id'] for row in bank if party_key(row['customer'], rules) in prepaid_parties}
     offsets = {}
     for customer, policy in rules.get('settlement_rules', {}).items():
         months = sorted({row['issue_date'][:7] for row in sales + purchases
@@ -100,7 +103,8 @@ def invoice_ledger(bank, sales, purchases, rules, as_of, due_dates=None, bundle_
                          and row['issue_date'][:7] >= policy['netting_start_month']})
         for month in months:
             by_kind = [[row for row in invoices if row['issue_date'][:7] == month
-                        and party_key(row['customer'], rules) == party_key(customer, rules)]
+                        and party_key(row['customer'], rules) == party_key(customer, rules)
+                        and row['invoice_id'] not in prepaid_invoices]
                        for invoices in (sales, purchases)]
             available = min(*(sum((max(money(row['total_amount']), Decimal(0)) for row in group), Decimal(0))
                               for group in by_kind))
@@ -117,13 +121,14 @@ def invoice_ledger(bank, sales, purchases, rules, as_of, due_dates=None, bundle_
     for kind, invoices, amount_key in (('매출', sales, 'deposit_amount'),
                                        ('매입', purchases, 'withdrawal_amount')):
         pool = [dict(row, remaining=money(row[amount_key])) for row in bank
-                if as_date(row['transaction_date']) <= as_of and money(row[amount_key]) > 0]
+                if as_date(row['transaction_date']) <= as_of and money(row[amount_key]) > 0
+                and (kind != '매입' or row['transaction_id'] not in topups)]
         pool.sort(key=lambda row: (row['transaction_date'], row['transaction_id']))
         by_id = {tx['transaction_id']: tx for tx in pool}
         manual_by_invoice = {}
         for inv in invoices:
             invoice_id = inv['invoice_id']
-            if inv['issue_date'] > str(as_of):
+            if inv['issue_date'] > str(as_of) or invoice_id in prepaid_invoices:
                 continue
             balance = money(inv['total_amount']) - offsets.get(invoice_id, Decimal(0))
             if kind == '매입' and party_key(inv['customer'], rules) in payout_vendors:
@@ -154,11 +159,12 @@ def invoice_ledger(bank, sales, purchases, rules, as_of, due_dates=None, bundle_
             offset = offsets.get(inv['invoice_id'], Decimal(0))
             matches = list(manual_by_invoice.get(inv['invoice_id'], []))
             remaining = amount - offset - sum(match['amount'] for match in matches)
-            payout_deducted = (amount - offset if kind == '매입' and amount > 0 and
+            prepaid = kind == '매입' and inv['invoice_id'] in prepaid_invoices
+            payout_deducted = (amount - offset if kind == '매입' and not prepaid and amount > 0 and
                                party_key(inv['customer'], rules) in payout_vendors else Decimal(0))
-            if payout_deducted:
+            if payout_deducted or prepaid:
                 remaining = Decimal(0)
-            if remaining > 0 and not payout_deducted:
+            if remaining > 0:
                 for tx in pool:
                     if inv.get('inclusion_reason') and (
                             tx['food_status'] != '식품부문 포함' or
@@ -174,7 +180,7 @@ def invoice_ledger(bank, sales, purchases, rules, as_of, due_dates=None, bundle_
                                         amount=int(allocated), transaction_id=tx['transaction_id']))
                     if not remaining:
                         break
-            status = ('확인필요' if amount <= 0 else '정산완료(정산금 차감)' if payout_deducted else
+            status = ('정산완료(선불 충전)' if prepaid else '확인필요' if amount <= 0 else '정산완료(정산금 차감)' if payout_deducted else
                       '정산완료' if not remaining else
                       '일부' if remaining < amount else
                       '미정산-기한 지남' if due < as_of else '미정산-기한 전')
@@ -182,7 +188,7 @@ def invoice_ledger(bank, sales, purchases, rules, as_of, due_dates=None, bundle_
                                issue_date=inv['issue_date'], customer=inv['customer'],
                                total_amount=int(amount), paid_amount=int(amount - remaining),
                                offset_amount=int(offset), payout_deducted_amount=int(payout_deducted),
-                               bank_paid_amount=int(amount - offset - payout_deducted - remaining),
+                               bank_paid_amount=0 if prepaid else int(amount - offset - payout_deducted - remaining),
                                outstanding_amount=int(remaining), due_date=str(due),
                                status=status, matches=matches,
                                inclusion_reason=inv.get('inclusion_reason', '')))
@@ -205,7 +211,7 @@ def invoice_ledger(bank, sales, purchases, rules, as_of, due_dates=None, bundle_
         total = sum(row['outstanding_amount'] for row in group)
         issued = as_date(issue_date)
         candidates = sorted((row for row in bank
-                             if row['transaction_id'] not in used_withdrawals | reserved
+                             if row['transaction_id'] not in used_withdrawals | reserved | topups
                              and as_date(row['transaction_date']) <= as_of
                              and abs((as_date(row['transaction_date']) - issued).days) <= 3
                              and money(row['withdrawal_amount']) >= total
@@ -255,7 +261,11 @@ def settlement_match_context(bank, sales, purchases, rules, as_of, ledger, match
     }
     candidates = {}
     needed = {tid for allocations in matches.values() for tid in allocations}
+    prepaid_parties = {party_key(name, rules) for name in rules.get('prepaid_topup_vendors', [])}
+    topups = {tx['transaction_id'] for tx in bank if party_key(tx['customer'], rules) in prepaid_parties}
     for row in ledger:
+        if row['status'] == '정산완료(선불 충전)':
+            continue
         key = 'deposit_amount' if row['invoice_type'] == '매출' else 'withdrawal_amount'
         party = party_key(row['customer'], rules)
         exact = normalized_party(row['customer'])
@@ -265,6 +275,8 @@ def settlement_match_context(bank, sales, purchases, rules, as_of, ledger, match
             if amount <= 0:
                 continue
             tid = tx['transaction_id']
+            if key == 'withdrawal_amount' and tid in topups:
+                continue
             same = bool(exact) and exact == normalized_party(tx['customer'])
             if party_key(tx['customer'], rules) == party or same:
                 needed.add(tid)
@@ -272,7 +284,8 @@ def settlement_match_context(bank, sales, purchases, rules, as_of, ledger, match
                 choices[tid] = '같은 이름 선입금·선출금' if tx['transaction_date'] < row['issue_date'] else '같은 이름'
             elif amount in (row['total_amount'], row['outstanding_amount']):
                 choices[tid] = '다른 이름·같은 금액'
-        choices.update({tid: choices.get(tid, '저장된 매칭') for tid in matches.get(row['invoice_id'], {})})
+        choices.update({tid: choices.get(tid, '저장된 매칭') for tid in matches.get(row['invoice_id'], {})
+                        if key != 'withdrawal_amount' or tid not in topups})
         candidates[row['invoice_id']] = choices
         needed.update(choices)
     fields = ('transaction_id', 'transaction_date', 'transaction_datetime', 'customer',
@@ -281,7 +294,8 @@ def settlement_match_context(bank, sales, purchases, rules, as_of, ledger, match
     for tx in bank:
         customs = any(name in (tx['customer'] + ' ' + tx.get('description', ''))
                       for name in ('지유관세사무소', '류지훈'))
-        if tx['transaction_id'] in needed or customs:
+        if (tx['transaction_id'] in needed or customs) and (
+                tx['transaction_id'] not in topups or money(tx['deposit_amount']) > 0):
             item = {k: tx[k] for k in fields if k in tx}
             if customs and not any(name in tx['customer'] for name in ('지유관세사무소', '류지훈')):
                 item['description'] = '지유관세사무소'
@@ -289,7 +303,7 @@ def settlement_match_context(bank, sales, purchases, rules, as_of, ledger, match
     invoice_parties = {'party:' + normalized_party(row['customer']) for rows in source.values() for row in rows}
     replay_rules = {k: rules[k] for k in ('include_keywords', 'exclude_keywords', 'customer_aliases',
                     'settlement_rules', 'b2b_payment_terms_days', 'purchase_invoice_due_rule',
-                    'payout_deducted_fee_vendors') if k in rules}
+                    'payout_deducted_fee_vendors', 'prepaid_topup_vendors') if k in rules}
     replay_rules['_admin_decisions'] = {k: v for k, v in rules.get('_admin_decisions', {}).items() if k in invoice_parties}
     return dict(**source, as_of=str(as_of), due_dates=due_dates or {}, bundles=bundles or {}, candidates=candidates,
                 rules=replay_rules, bank=bank_rows)
