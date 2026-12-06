@@ -32,10 +32,11 @@ from pathlib import Path
 from flask import Flask, render_template_string, request, jsonify, Response, send_file, make_response
 try:
     from .cloud_storage import CloudStore, restore_latest
-    from . import monthly_close
+    from . import monthly_close, settlement_match_calculator
 except ImportError:
     from cloud_storage import CloudStore, restore_latest
     import monthly_close
+    import settlement_match_calculator
 
 KST = timezone(timedelta(hours=9))
 
@@ -4720,6 +4721,59 @@ def save_settlement_bundle_confirmation():
         return jsonify(success=False, code='SETTLEMENT_BUNDLE_SAVE_FAILED'), 503
 
 
+@app.route('/api/admin/settlement-matches', methods=['GET', 'POST'])
+@require_admin
+def admin_settlement_matches():
+    try:
+        replay_settlement_matches = settlement_match_calculator.replay_settlement_matches
+        validate = settlement_match_calculator.validate
+        data, _ = _pnl_close_source()
+        context = data['settlements']['manual_match_context']
+        current = _call_gas_bridge('settlement_match_load', retries=0)
+        if current.get('success') is not True or not isinstance(current.get('version'), str):
+            raise RuntimeError('settlement_match_load')
+        matches = validate(current.get('matches'))
+        version = current['version']
+        if request.method == 'GET':
+            return jsonify(success=True, version=version, matches=matches,
+                           rows=replay_settlement_matches(context, matches))
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict) or not isinstance(body.get('invoice_id'), str):
+            return jsonify(success=False, code='SETTLEMENT_MATCH_INVALID'), 400
+        if body.get('version') != version:
+            return jsonify(success=False, code='SETTLEMENT_MATCH_CONFLICT'), 409
+        invoice_id, allocations = body['invoice_id'], body.get('allocations')
+        choices = context['candidates'].get(invoice_id)
+        if (choices is None or not isinstance(allocations, dict)
+                or set(allocations) - (set(choices) | set(matches.get(invoice_id, {})))):
+            return jsonify(success=False, code='SETTLEMENT_MATCH_INVALID'), 400
+        # Preserve customs bundle reservations even before the next PC calculation.
+        baseline = replay_settlement_matches(context, matches)
+        reserved = {row['bundle_recommendation']['transaction_id'] for row in baseline
+                    if row.get('bundle_recommendation')}
+        bundled = {row['invoice_id'] for row in baseline if row.get('bundle_recommendation')}
+        if allocations and (reserved.intersection(allocations) or invoice_id in bundled):
+            return jsonify(success=False, code='SETTLEMENT_MATCH_BUNDLE_RESERVED'), 409
+        proposed = dict(matches)
+        if allocations:
+            proposed[invoice_id] = allocations
+        else:
+            proposed.pop(invoice_id, None)
+        validate(proposed)
+        rows = replay_settlement_matches(context, proposed)
+        saved = _call_gas_bridge('settlement_match_save', payload={
+            'version': version, 'invoice_id': invoice_id, 'allocations': allocations}, retries=0)
+        if saved.get('code') == 'SETTLEMENT_MATCH_CONFLICT':
+            return jsonify(success=False, code='SETTLEMENT_MATCH_CONFLICT'), 409
+        if saved.get('success') is not True or saved.get('matches') != proposed:
+            raise RuntimeError('settlement_match_save')
+        return jsonify(success=True, version=saved['version'], matches=proposed, rows=rows)
+    except ValueError:
+        return jsonify(success=False, code='SETTLEMENT_MATCH_INVALID_ALLOCATION'), 400
+    except (KeyError, OSError, RuntimeError, TypeError):
+        return jsonify(success=False, code='SETTLEMENT_MATCH_UNAVAILABLE'), 503
+
+
 @app.route("/api/admin/drive/sync-now", methods=["POST"])
 @require_admin
 def admin_drive_sync_now():
@@ -4835,6 +4889,14 @@ HTML_TEMPLATE = r"""
         #cashflowFilterChips button > div:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         #settlementListContainer .font-mono { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         #settlementListContainer .justify-between { gap: 8px; min-width: 0; }
+        #settlementMatchDialog { width: min(92vw, 32rem); max-height: 85vh; margin: auto; overflow: auto; overflow-wrap: anywhere; }
+        #settlementMatchDialog select, #settlementMatchDialog input { width: 100%; min-width: 0; }
+        @media (max-width: 640px) {
+            #settlementListContainer table, #settlementListContainer tbody,
+            #settlementListContainer tr, #settlementListContainer td { display: block; min-width: 0; }
+            #settlementListContainer thead { display: none; }
+            #settlementListContainer td { text-align: left; overflow-wrap: anywhere; }
+        }
         @media (max-width: 640px) {
             #tabContent_sales table { min-width: 1100px; }
             #tabContent_sales table th:nth-child(3), #tabContent_sales table td:nth-child(3) {
@@ -5764,6 +5826,19 @@ HTML_TEMPLATE = r"""
                     </div>
                     <span id="settlementCountBadge" class="px-2 py-0.5 rounded text-[10px] font-bold bg-indigo-50 text-indigo-700">0건</span>
                 </div>
+                <dialog id="settlementMatchDialog" class="rounded-xl border p-4 text-sm">
+                    <form method="dialog"><button class="float-right" aria-label="닫기">닫기</button></form>
+                    <h3 id="settlementMatchTitle" class="font-bold">수동 매칭</h3>
+                    <p id="settlementMatchMessage" role="status" class="text-rose-700"></p>
+                    <div id="settlementMatchDraft" class="my-2"></div>
+                    <label class="block">통장 거래<select id="settlementMatchTx" class="border rounded p-1"></select></label>
+                    <label class="block mt-2">배분 금액(원)<input id="settlementMatchAmount" type="number" min="1" step="1" class="border rounded p-1"></label>
+                    <div class="flex flex-wrap gap-3 mt-3">
+                        <button type="button" onclick="addSettlementMatch()">배분 추가</button>
+                        <button type="button" onclick="submitSettlementMatch(false)">저장</button>
+                        <button type="button" onclick="submitSettlementMatch(true)">수동 매칭 취소</button>
+                    </div>
+                </dialog>
                 <div id="settlementListContainer" class="overflow-x-auto">
                     <!-- Invoice table -->
                 </div>
@@ -16900,6 +16975,105 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                 notifyUser('약정 지급 예정일을 Drive에 저장했습니다.', 'success');
             } catch (error) { notifyUser('약정일을 저장하지 못했습니다. 다시 확인해주세요.', 'error'); }
         }
+        let settlementMatchEditor = null;
+        function settlementMatchNode(id) { return document.getElementById('settlementMatch' + id); }
+        async function openSettlementMatch(invoiceId) {
+            const data = currentDashboardData;
+            const context = data?.settlements?.manual_match_context;
+            if (!isAdminMode || !context) return;
+            try {
+                const response = await adminFetch('/api/admin/settlement-matches', {cache:'no-store'});
+                const snapshot = await response.json();
+                if (!response.ok || !snapshot.success || data !== currentDashboardData) throw new Error();
+                const row = snapshot.rows.find(r => r.invoice_id === invoiceId);
+                if (!row) throw new Error();
+                settlementMatchEditor = {data, context, snapshot, row, draft:{...snapshot.matches[invoiceId]}, busy:false};
+                settlementMatchNode('Title').textContent = row.customer + ' · 수동 매칭';
+                settlementMatchNode('Message').textContent = '';
+                settlementMatchNode('Amount').value = '';
+                renderSettlementMatchDraft();
+                settlementMatchNode('Dialog').showModal();
+            } catch (error) { notifyUser('수동 매칭 자료를 불러오지 못했습니다.', 'error'); }
+        }
+        function settlementMatchDetails(tid) {
+            const {context, row, snapshot} = settlementMatchEditor;
+            const tx = context.bank.find(item => item.transaction_id === tid);
+            if (!tx) return null;
+            const field = row.invoice_type === '매출' ? 'deposit_amount' : 'withdrawal_amount';
+            const spent = snapshot.rows.filter(item => item.invoice_type === row.invoice_type && item.invoice_id !== row.invoice_id)
+                .flatMap(item => item.matches || []).filter(item => item.manual && item.transaction_id === tid)
+                .reduce((sum, item) => sum + item.amount, 0);
+            return {tx, available: Number(tx[field]) - spent};
+        }
+        function renderSettlementMatchDraft() {
+            const {context, row, draft, snapshot} = settlementMatchEditor;
+            const choices = {...context.candidates[row.invoice_id]};
+            for (const tid of Object.keys(snapshot.matches[row.invoice_id] || {})) choices[tid] ||= '저장된 매칭';
+            settlementMatchNode('Tx').innerHTML = '<option value="">통장 거래 선택</option>';
+            for (const [tid, reason] of Object.entries(choices)) {
+                const details = settlementMatchDetails(tid);
+                if (!details) continue;
+                const {tx, available} = details;
+                const label = [tx.transaction_date, tx.customer, reason, '배분 가능 ' + fmtWon(available)];
+                if (tx.food_status !== '식품부문 포함') label.push('식품 포함 아님');
+                settlementMatchNode('Tx').add(new Option(label.join(' · '), tid));
+            }
+            const box = settlementMatchNode('Draft');
+            box.replaceChildren();
+            for (const [tid, amount] of Object.entries(draft)) {
+                const details = settlementMatchDetails(tid);
+                const line = document.createElement('div');
+                line.textContent = [details?.tx.transaction_date, details?.tx.customer, fmtWon(amount)].join(' · ') + ' ';
+                const remove = document.createElement('button');
+                remove.type = 'button';
+                remove.textContent = '빼기';
+                remove.onclick = () => { delete draft[tid]; renderSettlementMatchDraft(); };
+                line.append(remove);
+                box.append(line);
+            }
+        }
+        function addSettlementMatch() {
+            const editor = settlementMatchEditor;
+            if (!editor || editor.busy) return;
+            const tid = settlementMatchNode('Tx').value;
+            const amount = Number(settlementMatchNode('Amount').value);
+            const details = settlementMatchDetails(tid);
+            const other = Object.entries(editor.draft).filter(([key]) => key !== tid)
+                .reduce((sum, [, value]) => sum + value, 0);
+            if (!details || !Number.isSafeInteger(amount) || amount <= 0 || amount > details.available ||
+                other + amount > editor.row.total_amount - editor.row.offset_amount - editor.row.payout_deducted_amount) {
+                settlementMatchNode('Message').textContent = '통장 거래와 계산서의 배분 가능 금액을 확인해주세요.';
+                return;
+            }
+            editor.draft[tid] = amount;
+            settlementMatchNode('Message').textContent = '';
+            settlementMatchNode('Amount').value = '';
+            renderSettlementMatchDraft();
+        }
+        async function submitSettlementMatch(cancel) {
+            const editor = settlementMatchEditor;
+            if (!editor || editor.busy || !isAdminMode || editor.data !== currentDashboardData) return;
+            if (!cancel && !Object.keys(editor.draft).length) {
+                settlementMatchNode('Message').textContent = '먼저 배분을 추가해주세요.';
+                return;
+            }
+            editor.busy = true;
+            try {
+                const response = await adminFetch('/api/admin/settlement-matches', {method:'POST',
+                    body:JSON.stringify({invoice_id:editor.row.invoice_id, version:editor.snapshot.version,
+                        allocations:cancel ? {} : editor.draft})});
+                const data = await response.json();
+                if (!response.ok || !data.success) {
+                    settlementMatchNode('Message').textContent = data.code === 'SETTLEMENT_MATCH_CONFLICT' ?
+                        '다른 변경이 먼저 저장됐습니다. 창을 닫고 다시 열어주세요.' : '저장하지 못했습니다. 배분 가능 금액을 확인해주세요.';
+                    return;
+                }
+                editor.data.settlements.invoice_items = data.rows;
+                if (editor.data === currentDashboardData) renderSettlementTable(editor.data);
+                settlementMatchNode('Dialog').close();
+            } catch (error) { settlementMatchNode('Message').textContent = '저장 결과를 확인하지 못했습니다. 창을 다시 열어주세요.'; }
+            finally { editor.busy = false; }
+        }
         function renderSettlementTable(d) {
             const box = document.getElementById('settlementListContainer');
             const badge = document.getElementById('settlementCountBadge');
@@ -16911,11 +17085,13 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             const bundleNotice = settlements.settlement_bundle_status === 'SETTLEMENT_BUNDLE_UNCONNECTED' ? '묶음 확정 미연결' :
                 settlements.settlement_bundle_status === 'SETTLEMENT_BUNDLE_STALE' ? '묶음 확정 이전 사본 사용' : '';
             const reviewCount = foodReviewCounts(d).invoice;
-            const notice = `<p class="px-2 py-1 text-xs text-amber-800">${[dueNotice, bundleNotice, reviewCount ? `미분류 계산서 ${reviewCount}건 확인필요` : ''].filter(Boolean).join(' · ')}</p>`;
+            const matchNotice = settlements.manual_match_status === 'SETTLEMENT_MATCH_STALE' ? '수동 매칭 이전 사본 사용' :
+                settlements.manual_match_status === 'SETTLEMENT_MATCH_UNCONNECTED' ? 'PC 수동 매칭 미연결' : '';
+            const notice = `<p class="px-2 py-1 text-xs text-amber-800">${[dueNotice, bundleNotice, matchNotice, reviewCount ? `미분류 계산서 ${reviewCount}건 확인필요` : ''].filter(Boolean).join(' · ')}</p>`;
             if (currentCashflowMonth !== 'all') rows = rows.filter(row => String(row.issue_date || '').startsWith(currentCashflowMonth));
             if (badge) badge.innerText = rows.length + '건';
             if (!rows.length) { box.innerHTML = notice + '<p class="py-6 text-center text-xs text-slate-500">해당 월 계산서가 없습니다.</p>'; return; }
-            const asOf = String((d.metadata || {}).as_of || '').slice(0, 10);
+            const asOf = String(settlements.manual_match_context?.as_of || (d.metadata || {}).as_of || '').slice(0, 10);
             box.innerHTML = notice + `<table class="w-full min-w-[960px] text-xs text-left"><thead class="bg-slate-100 text-slate-700"><tr>
                 <th class="p-2">구분·작성일</th><th class="p-2">거래처·승인번호</th><th class="p-2 text-right">계산서 금액</th>
                 <th class="p-2">하나은행 거래일·금액 / 상계·정산금 차감</th><th class="p-2 text-right">남은 금액</th><th class="p-2">약정 지급 예정일</th><th class="p-2">상태</th>
@@ -16928,18 +17104,21 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                     const status = row.status === '확인필요' ? '확인필요' : row.payout_deducted_amount > 0 ? '정산완료(정산금 차감)' : bundleConfirmed ? '정산완료' : outstanding <= 0 ? '정산완료' : row.paid_amount > 0 && !row.bundle_confirmed ? '일부' :
                         (due && asOf && due < asOf ? '미정산-기한 지남' : '미정산-기한 전');
                     const warn = status !== '정산완료' && status !== '정산완료(정산금 차감)';
-                    const bankMatches = (row.matches || []).map(tx => `${escapeHtml(tx.transaction_date)} · ${fmtWon(tx.amount)}`).join('<br>');
+                    const bankMatches = (row.matches || []).map(tx => `${escapeHtml(tx.transaction_date)} · ${fmtWon(tx.amount)}${tx.manual ? ' · 수동 매칭' : ''}${tx.non_food ? ' · 식품 포함 아님' : ''}`).join('<br>');
                     const bundleText = bundle ? `${bundleConfirmed ? '묶음 확정' : '묶음 추천'} · ${escapeHtml(bundle.transaction_datetime || bundle.transaction_date)} · ${fmtWon(bundle.withdrawal_amount)}<br>계산서 합계 ${fmtWon(bundle.invoice_total)} · 정산서 묶음 차액 ${fmtWon(bundle.bundle_difference)}` : '';
                     const bundleButton = bundle && isAdminMode && row.invoice_id === bundle.invoice_ids[0] ?
                         `<button type="button" class="ml-1 text-indigo-700 font-bold" onclick="saveSettlementBundleConfirmation('${escapeHtml(bundle.group_id)}','${escapeHtml(bundle.transaction_id)}',${bundleConfirmed ? 'false' : 'true'})">${bundleConfirmed ? '확정 취소' : '수동 확정'}</button>` : '';
                     const matches = [bankMatches, row.offset_amount > 0 ? `계산서 상계 · ${fmtWon(row.offset_amount)}` : '', row.payout_deducted_amount > 0 ? `정산금 차감 · ${fmtWon(row.payout_deducted_amount)}` : '', bundleText + bundleButton].filter(Boolean).join('<br>') || '대조 거래 없음';
                     const editor = isAdminMode ? `<input type="date" data-settlement-due="${escapeHtml(row.invoice_id)}" value="${escapeHtml(due)}" class="border rounded p-1 text-xs"><button type="button" onclick="saveSettlementDueDate('${escapeHtml(row.invoice_id)}')" class="ml-1 text-indigo-700 font-bold">저장</button>` : escapeHtml(due || '-');
+                    const manualButton = isAdminMode && !bundle && settlements.manual_match_context &&
+                        ((outstanding > 0 && row.total_amount > 0) || (row.matches || []).some(tx => tx.manual)) ?
+                        `<button type="button" class="ml-1 underline text-indigo-700" data-invoice="${escapeHtml(row.invoice_id)}" onclick="openSettlementMatch(this.dataset.invoice)">수동 매칭</button>` : '';
                     return `<tr class="border-t ${warn ? 'bg-rose-50' : 'bg-white'}">
                         <td class="p-2">${escapeHtml(row.invoice_type)}<br>${escapeHtml(row.issue_date)}</td>
-                        <td class="p-2 font-medium">${escapeHtml(row.customer)}<br><span class="font-mono text-slate-500">${escapeHtml(row.invoice_id)}</span></td>
+                        <td class="p-2 font-medium">${escapeHtml(row.customer)}<br><span class="font-mono text-slate-500">${escapeHtml(row.invoice_id)}</span>${row.inclusion_reason ? `<br><span class="text-slate-500">${escapeHtml(row.inclusion_reason)}</span>` : ''}</td>
                         <td class="p-2 text-right font-mono">${fmtWon(row.total_amount)}</td><td class="p-2">${matches}</td>
                         <td class="p-2 text-right font-mono ${warn ? 'font-bold text-rose-700' : ''}">${fmtWon(outstanding)}</td>
-                        <td class="p-2">${editor}</td><td class="p-2 font-bold ${warn ? 'text-rose-700' : 'text-emerald-700'}">${status}</td>
+                        <td class="p-2">${editor}</td><td class="p-2 font-bold ${warn ? 'text-rose-700' : 'text-emerald-700'}">${status}${manualButton}</td>
                     </tr>`;
                 }).join('')}</tbody></table>`;
         }
