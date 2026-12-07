@@ -164,6 +164,9 @@ def invoice_ledger(bank, sales, purchases, rules, as_of, due_dates=None, bundle_
                                party_key(inv['customer'], rules) in payout_vendors else Decimal(0))
             if payout_deducted or prepaid:
                 remaining = Decimal(0)
+            outside = rules.get('outside_bank_payments', {}).get(inv['invoice_id']) if kind == '매입' else None
+            if outside and as_date(outside['payment_date']) > as_of:
+                outside = None
             if remaining > 0:
                 for tx in pool:
                     if inv.get('inclusion_reason') and (
@@ -180,7 +183,10 @@ def invoice_ledger(bank, sales, purchases, rules, as_of, due_dates=None, bundle_
                                         amount=int(allocated), transaction_id=tx['transaction_id']))
                     if not remaining:
                         break
-            status = ('정산완료(선불 충전)' if prepaid else '확인필요' if amount <= 0 else '정산완료(정산금 차감)' if payout_deducted else
+            outside_conflict = bool(outside and outside['amount'] > remaining)
+            outside_paid = outside['amount'] if outside and not outside_conflict else 0
+            remaining -= outside_paid
+            status = ('확인필요' if outside_conflict else '정산완료(선불 충전)' if prepaid else '확인필요' if amount <= 0 else '정산완료(정산금 차감)' if payout_deducted else
                       '정산완료' if not remaining else
                       '일부' if remaining < amount else
                       '미정산-기한 지남' if due < as_of else '미정산-기한 전')
@@ -188,10 +194,12 @@ def invoice_ledger(bank, sales, purchases, rules, as_of, due_dates=None, bundle_
                                issue_date=inv['issue_date'], customer=inv['customer'],
                                total_amount=int(amount), paid_amount=int(amount - remaining),
                                offset_amount=int(offset), payout_deducted_amount=int(payout_deducted),
-                               bank_paid_amount=0 if prepaid else int(amount - offset - payout_deducted - remaining),
+                               bank_paid_amount=0 if prepaid else int(amount - offset - payout_deducted - outside_paid - remaining),
                                outstanding_amount=int(remaining), due_date=str(due),
                                status=status, matches=matches,
                                inclusion_reason=inv.get('inclusion_reason', '')))
+            if outside:
+                result[-1]['outside_bank_payment'] = dict(outside, applied=not outside_conflict)
     # A customs statement can contain amounts without tax invoices. Keep its
     # withdrawal out of ordinary FIFO allocation until a user confirms the group.
     used_withdrawals = {match['transaction_id'] for row in result if row['invoice_type'] == '매입'
@@ -303,7 +311,7 @@ def settlement_match_context(bank, sales, purchases, rules, as_of, ledger, match
     invoice_parties = {'party:' + normalized_party(row['customer']) for rows in source.values() for row in rows}
     replay_rules = {k: rules[k] for k in ('include_keywords', 'exclude_keywords', 'customer_aliases',
                     'settlement_rules', 'b2b_payment_terms_days', 'purchase_invoice_due_rule',
-                    'payout_deducted_fee_vendors', 'prepaid_topup_vendors') if k in rules}
+                    'payout_deducted_fee_vendors', 'prepaid_topup_vendors', 'outside_bank_payments') if k in rules}
     replay_rules['_admin_decisions'] = {k: v for k, v in rules.get('_admin_decisions', {}).items() if k in invoice_parties}
     return dict(**source, as_of=str(as_of), due_dates=due_dates or {}, bundles=bundles or {}, candidates=candidates,
                 rules=replay_rules, bank=bank_rows)

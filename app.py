@@ -17131,10 +17131,12 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                         (due && asOf && due < asOf ? '미정산-기한 지남' : '미정산-기한 전');
                     const warn = !prepaid && status !== '정산완료' && status !== '정산완료(정산금 차감)';
                     const bankMatches = (row.matches || []).map(tx => `${escapeHtml(tx.transaction_date)} · ${fmtWon(tx.amount)}${tx.manual ? ' · 수동 매칭' : ''}${tx.non_food ? ' · 식품 포함 아님' : ''}`).join('<br>');
+                    const outside = row.outside_bank_payment;
+                    const outsideText = outside ? `${escapeHtml(outside.payment_date)} · ${Number(outside.amount).toLocaleString('ko-KR')} · 지급 기록(은행 자료 기간 밖)${outside.applied ? '' : ' · 잔액 초과로 미반영'}` : '';
                     const bundleText = bundle ? `${bundleConfirmed ? '묶음 확정' : '묶음 추천'} · ${escapeHtml(bundle.transaction_datetime || bundle.transaction_date)} · ${fmtWon(bundle.withdrawal_amount)}<br>계산서 합계 ${fmtWon(bundle.invoice_total)} · 정산서 묶음 차액 ${fmtWon(bundle.bundle_difference)}` : '';
                     const bundleButton = bundle && isAdminMode && row.invoice_id === bundle.invoice_ids[0] ?
                         `<button type="button" class="ml-1 text-indigo-700 font-bold" onclick="saveSettlementBundleConfirmation('${escapeHtml(bundle.group_id)}','${escapeHtml(bundle.transaction_id)}',${bundleConfirmed ? 'false' : 'true'})">${bundleConfirmed ? '확정 취소' : '수동 확정'}</button>` : '';
-                    const matches = prepaid ? '선불 충전 방식' : [bankMatches, row.offset_amount > 0 ? `계산서 상계 · ${fmtWon(row.offset_amount)}` : '', row.payout_deducted_amount > 0 ? `정산금 차감 · ${fmtWon(row.payout_deducted_amount)}` : '', bundleText + bundleButton].filter(Boolean).join('<br>') || '대조 거래 없음';
+                    const matches = prepaid && !outside ? '선불 충전 방식' : [bankMatches, outsideText, row.offset_amount > 0 ? `계산서 상계 · ${fmtWon(row.offset_amount)}` : '', row.payout_deducted_amount > 0 ? `정산금 차감 · ${fmtWon(row.payout_deducted_amount)}` : '', bundleText + bundleButton].filter(Boolean).join('<br>') || '대조 거래 없음';
                     const editor = isAdminMode ? `<input type="date" data-settlement-due="${escapeHtml(row.invoice_id)}" value="${escapeHtml(due)}" class="border rounded p-1 text-xs"><button type="button" onclick="saveSettlementDueDate('${escapeHtml(row.invoice_id)}')" class="ml-1 text-indigo-700 font-bold">저장</button>` : escapeHtml(due || '-');
                     const manualButton = isAdminMode && !bundle && settlements.manual_match_context &&
                         ((outstanding > 0 && row.total_amount > 0) || (row.matches || []).some(tx => tx.manual)) ?
