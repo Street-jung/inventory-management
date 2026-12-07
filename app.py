@@ -5834,9 +5834,9 @@ HTML_TEMPLATE = r"""
                     <label class="block">통장 거래<select id="settlementMatchTx" class="border rounded p-1"></select></label>
                     <label class="block mt-2">배분 금액(원)<input id="settlementMatchAmount" type="number" min="1" step="1" class="border rounded p-1"></label>
                     <div class="flex flex-wrap gap-3 mt-3">
-                        <button type="button" onclick="addSettlementMatch()">배분 추가</button>
-                        <button type="button" onclick="submitSettlementMatch(false)">저장</button>
-                        <button type="button" onclick="submitSettlementMatch(true)">수동 매칭 취소</button>
+                        <button type="button" class="border rounded px-3 py-1" onclick="addSettlementMatch()">배분 추가</button>
+                        <button type="button" class="border rounded px-3 py-1 bg-indigo-600 text-white" onclick="submitSettlementMatch(false)">저장</button>
+                        <button type="button" class="border rounded px-3 py-1" onclick="submitSettlementMatch(true)">수동 매칭 취소</button>
                     </div>
                 </dialog>
                 <div id="settlementListContainer" class="overflow-x-auto">
@@ -16976,6 +16976,22 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             } catch (error) { notifyUser('약정일을 저장하지 못했습니다. 다시 확인해주세요.', 'error'); }
         }
         let settlementMatchEditor = null;
+        let settlementMatchSaved = null; // 저장한 매칭으로 다시 계산한 행. 같은 게시본에서만 사용
+        let settlementMatchLoadedFor = null;
+        function settlementMatchKey(d) { return d?._generation?.revision || ''; }
+        function applySettlementMatchRows(key, rows) {
+            if (key !== settlementMatchKey(currentDashboardData)) return;
+            settlementMatchSaved = {key, rows};
+            renderSettlementTable(currentDashboardData);
+        }
+        async function loadSettlementMatchRows(key) {
+            settlementMatchLoadedFor = key;
+            try {
+                const response = await adminFetch('/api/admin/settlement-matches', {cache:'no-store'});
+                const snapshot = await response.json();
+                if (response.ok && snapshot.success) applySettlementMatchRows(key, snapshot.rows);
+            } catch (error) { console.error('settlement match load', error); }
+        }
         function settlementMatchNode(id) { return document.getElementById('settlementMatch' + id); }
         async function openSettlementMatch(invoiceId) {
             const data = currentDashboardData;
@@ -16984,7 +17000,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             try {
                 const response = await adminFetch('/api/admin/settlement-matches', {cache:'no-store'});
                 const snapshot = await response.json();
-                if (!response.ok || !snapshot.success || data !== currentDashboardData) throw new Error();
+                if (!response.ok || !snapshot.success || settlementMatchKey(data) !== settlementMatchKey(currentDashboardData)) throw new Error();
                 const row = snapshot.rows.find(r => r.invoice_id === invoiceId);
                 if (!row) throw new Error();
                 settlementMatchEditor = {data, context, snapshot, row, draft:{...snapshot.matches[invoiceId]}, busy:false};
@@ -17052,12 +17068,18 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
         }
         async function submitSettlementMatch(cancel) {
             const editor = settlementMatchEditor;
-            if (!editor || editor.busy || !isAdminMode || editor.data !== currentDashboardData) return;
+            if (!editor || editor.busy) return;
+            const key = settlementMatchKey(editor.data);
+            if (!isAdminMode || key !== settlementMatchKey(currentDashboardData)) {
+                settlementMatchNode('Message').textContent = '자료가 갱신됐거나 관리자 모드가 끝났습니다. 창을 닫고 다시 열어주세요.';
+                return;
+            }
             if (!cancel && !Object.keys(editor.draft).length) {
                 settlementMatchNode('Message').textContent = '먼저 배분을 추가해주세요.';
                 return;
             }
             editor.busy = true;
+            settlementMatchNode('Message').textContent = '저장 중입니다…';
             try {
                 const response = await adminFetch('/api/admin/settlement-matches', {method:'POST',
                     body:JSON.stringify({invoice_id:editor.row.invoice_id, version:editor.snapshot.version,
@@ -17068,9 +17090,9 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                         '다른 변경이 먼저 저장됐습니다. 창을 닫고 다시 열어주세요.' : '저장하지 못했습니다. 배분 가능 금액을 확인해주세요.';
                     return;
                 }
-                editor.data.settlements.invoice_items = data.rows;
-                if (editor.data === currentDashboardData) renderSettlementTable(editor.data);
+                applySettlementMatchRows(key, data.rows);
                 settlementMatchNode('Dialog').close();
+                notifyUser(cancel ? '수동 매칭을 취소했습니다.' : '수동 매칭을 저장했습니다.', 'success');
             } catch (error) { settlementMatchNode('Message').textContent = '저장 결과를 확인하지 못했습니다. 창을 다시 열어주세요.'; }
             finally { editor.busy = false; }
         }
@@ -17078,8 +17100,11 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             const box = document.getElementById('settlementListContainer');
             const badge = document.getElementById('settlementCountBadge');
             if (!box || !d) return;
-            let rows = ((d.settlements || {}).invoice_items || []);
             const settlements = d.settlements || {};
+            const matchKey = settlementMatchKey(d);
+            let rows = settlementMatchSaved?.key === matchKey && settlements.manual_match_context ?
+                settlementMatchSaved.rows : (settlements.invoice_items || []);
+            if (isAdminMode && settlements.manual_match_context && settlementMatchLoadedFor !== matchKey) loadSettlementMatchRows(matchKey);
             const dueNotice = settlements.settlement_due_status === 'SETTLEMENT_DUE_UNCONNECTED' ? '약정일 미연결' :
                 settlements.settlement_due_status === 'SETTLEMENT_DUE_STALE' ? '약정일 이전 사본 사용' : '';
             const bundleNotice = settlements.settlement_bundle_status === 'SETTLEMENT_BUNDLE_UNCONNECTED' ? '묶음 확정 미연결' :
