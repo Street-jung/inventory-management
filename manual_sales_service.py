@@ -86,7 +86,7 @@ def quantity(value, field):
 
 
 def normalize(payload, operation):
-    fields = {'sale_date','counterparty','lines','order_discount','shipping_amount','vat_status','evidence_refs','memo','client_totals'}
+    fields = {'sale_date','counterparty','lines','order_discount','shipping_amount','logistics_amount','vat_status','evidence_refs','memo','client_totals'}
     if operation == 'update':
         fields |= {'expected_revision','reason'}
     obj(payload, fields, 'body')
@@ -195,6 +195,8 @@ def normalize(payload, operation):
                   allocations=[dict(line_index=k, amount=v) for k,v in sorted(mapped.items())]),
                   shipping_amount=shipping, totals=totals, vat_status=vat, vat_amount=None,
                   evidence_refs=clean_refs, memo=text(payload.get('memo'), 'memo', 2000))
+    if payload.get('logistics_amount') is not None:
+        result['logistics_amount'] = money(payload['logistics_amount'], 'logistics_amount')
     return result
 
 

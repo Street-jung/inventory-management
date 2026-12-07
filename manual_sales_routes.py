@@ -9,9 +9,11 @@ from flask import Blueprint, current_app, jsonify, request
 from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
 try:
     from .manual_sales_store import ManualSalesError, SQLiteManualSalesStore
+    from . import manual_sales_drive
     from .manual_sales_service import ManualSalesService, calendar, idem_key, integer, text, uuid_value, obj
 except ImportError:
     from manual_sales_store import ManualSalesError, SQLiteManualSalesStore
+    import manual_sales_drive
     from manual_sales_service import ManualSalesService, calendar, idem_key, integer, text, uuid_value, obj
 
 MAX_BODY = 128*1024
@@ -33,10 +35,22 @@ def configuration(app, probe=False):
     config = app.config
     mode = config.get('MANUAL_SALES_STORAGE_MODE', 'off')
     state = dict(enabled=enabled(config.get('MANUAL_SALES_ENABLED', False)), writable=False,
-                 storage_mode=mode if mode in ('off','sqlite_local','postgres') else 'unsupported', local_only=mode!='postgres', reason=None,
+                 storage_mode=mode if mode in ('off','sqlite_local','postgres','drive') else 'unsupported', local_only=mode not in ('postgres','drive'), reason=None,
                  configured=False,connection_health='not_checked',schema_ready=None,write_ready=None)
     if not state['enabled']:
         state['reason'] = 'FEATURE_DISABLED'
+    elif mode == 'drive':
+        state['configured'] = manual_sales_drive.configured()
+        state['writable'] = state['configured']
+        if not state['configured']:
+            state['reason'] = 'STORAGE_NOT_CONFIGURED'
+        elif probe:
+            try:
+                with manual_sales_drive.DriveManualSalesStore().transaction():
+                    pass
+                state.update(connection_health='healthy', schema_ready=True, write_ready=True)
+            except ManualSalesError as exc:
+                state.update(writable=False, connection_health='unavailable', write_ready=False, reason=exc.code)
     elif mode=='postgres':
         pg=postgres_module()
         try:
@@ -70,6 +84,8 @@ def configuration(app, probe=False):
 
 def service():
     state = configuration(current_app)
+    if state['storage_mode'] == 'drive' and state['writable']:
+        return ManualSalesService(manual_sales_drive.DriveManualSalesStore(), current_app.config.get('MANUAL_SALES_PRODUCT_PROVIDER'))
     if state['storage_mode']=='postgres' and state['configured'] and state['reason'] is None:
         return ManualSalesService(postgres_module().PostgresManualSalesStore(),current_app.config.get('MANUAL_SALES_PRODUCT_PROVIDER'))
     if not state['writable']:

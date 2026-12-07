@@ -65,6 +65,9 @@ function doPost(e) {
     if (action === "settlement_match_load" || action === "settlement_match_save") {
       return jsonResponse(handleSettlementMatch(action, body.payload || {}));
     }
+    if (action === "manual_sales_load" || action === "manual_sales_save") {
+      return jsonResponse(handleManualSales(action, body.payload || {}));
+    }
     if (action === "food_classification_load" || action === "food_classification_save") {
       return jsonResponse(handleFoodClassification(action, body.payload || {}));
     }

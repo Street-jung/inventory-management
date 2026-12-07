@@ -1383,7 +1383,7 @@ def _resolve_manual_sales_env_config():
     """
     raw_enabled = os.environ.get("MANUAL_SALES_ENABLED", "").strip().lower() in ("true", "1", "yes")
     raw_mode = os.environ.get("MANUAL_SALES_STORAGE_MODE", "").strip().lower()
-    mode = "postgres" if raw_mode == "postgres" else "off"
+    mode = raw_mode if raw_mode in ("postgres", "drive") else "off"
     return raw_enabled, mode
 
 
@@ -6488,6 +6488,8 @@ HTML_TEMPLATE = r"""
                                 <div>
                                     <label for="msFormShippingAmt" class="block font-semibold text-slate-700 mb-1">배송비 (원 · 거래당 1회)</label>
                                     <input type="number" id="msFormShippingAmt" min="0" step="1" value="0" oninput="onManualSaleFormEdited(); updateManualSaleTotals();" class="w-full px-3 py-1.5 border border-slate-300 rounded-lg bg-white text-xs font-mono">
+                                    <label for="msFormLogisticsAmt" class="block mt-2 font-semibold text-slate-700">물류비 (원 · 선택)</label>
+                                    <input type="number" id="msFormLogisticsAmt" min="0" step="1" oninput="onManualSaleFormEdited()" class="w-full px-3 py-1.5 border rounded-lg text-xs">
                                 </div>
                             </div>
 
@@ -6495,11 +6497,11 @@ HTML_TEMPLATE = r"""
 
                             <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                                 <div>
-                                    <label for="msFormVatStatus" class="block font-semibold text-slate-700 mb-1">VAT 구분 <span class="font-normal text-slate-400">(자동 10% 계산 안함)</span></label>
+                                    <label for="msFormVatStatus" class="block font-semibold text-slate-700 mb-1">VAT 구분 <span class="font-normal text-slate-400">(부가세 별도 상품은 집계 시 10% 가산)</span></label>
                                     <select id="msFormVatStatus" onchange="onManualSaleFormEdited()" class="w-full px-3 py-1.5 border border-slate-300 rounded-lg bg-white text-xs">
-                                        <option value="unverified">미확정</option>
+                                        <option value="unverified">선택하세요 (필수)</option>
                                         <option value="included">부가세 포함</option>
-                                        <option value="excluded">부가세 별도 (세액 자동가산 안함)</option>
+                                        <option value="excluded">부가세 별도 (집계 시 10% 가산)</option>
                                         <option value="exempt">면세</option>
                                     </select>
                                 </div>
@@ -6833,6 +6835,8 @@ HTML_TEMPLATE = r"""
                                 <div>
                                     <label for="msFormShippingAmt" class="block font-semibold text-slate-700 mb-1">배송비 (원 · 거래당 1회)</label>
                                     <input type="number" id="msFormShippingAmt" min="0" step="1" value="0" oninput="onManualSaleFormEdited(); updateManualSaleTotals();" class="w-full px-3 py-1.5 border border-slate-300 rounded-lg bg-white text-xs font-mono">
+                                    <label for="msFormLogisticsAmt" class="block mt-2 font-semibold text-slate-700">물류비 (원 · 선택)</label>
+                                    <input type="number" id="msFormLogisticsAmt" min="0" step="1" oninput="onManualSaleFormEdited()" class="w-full px-3 py-1.5 border rounded-lg text-xs">
                                 </div>
                             </div>
 
@@ -6840,11 +6844,11 @@ HTML_TEMPLATE = r"""
 
                             <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                                 <div>
-                                    <label for="msFormVatStatus" class="block font-semibold text-slate-700 mb-1">VAT 구분 <span class="font-normal text-slate-400">(자동 10% 계산 안함)</span></label>
+                                    <label for="msFormVatStatus" class="block font-semibold text-slate-700 mb-1">VAT 구분 <span class="font-normal text-slate-400">(부가세 별도 상품은 집계 시 10% 가산)</span></label>
                                     <select id="msFormVatStatus" onchange="onManualSaleFormEdited()" class="w-full px-3 py-1.5 border border-slate-300 rounded-lg bg-white text-xs">
-                                        <option value="unverified">미확정</option>
+                                        <option value="unverified">선택하세요 (필수)</option>
                                         <option value="included">부가세 포함</option>
-                                        <option value="excluded">부가세 별도 (세액 자동가산 안함)</option>
+                                        <option value="excluded">부가세 별도 (집계 시 10% 가산)</option>
                                         <option value="exempt">면세</option>
                                     </select>
                                 </div>
@@ -15415,7 +15419,8 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                     ? fmtWon(items.reduce((sum, item) => sum + item.revenue, 0)) : '미수집';
             };
             const coupang = amount('coupang_growth', 'coupang', 'rocket_growth');
-            detail.textContent = `${label} 합계 ${fmtWon(entry.revenue)} · ${entry.hasCoupangDaily === false ? '쿠팡 미포함(미수집)' : '쿠팡 ' + coupang} · 스마트스토어 ${amount('smartstore')} · 카페24 ${amount('cafe24')}`;
+            const b2b = channels.some(c => c.channel === 'b2b') ? ' · B2B ' + amount('b2b') : '';
+            detail.textContent = `${label} 합계 ${fmtWon(entry.revenue)} · ${entry.hasCoupangDaily === false ? '쿠팡 미포함(미수집)' : '쿠팡 ' + coupang} · 스마트스토어 ${amount('smartstore')} · 카페24 ${amount('cafe24')}${b2b}`;
         }
 
         // 일별 추이 채널 구분: 쿠팡 = 로켓그로스(2P) + 판매자배송(3P). 막대 누적과 월 합계가 같은 목록을 쓴다.
@@ -16230,6 +16235,9 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                     b2bChipEl.innerText = chRevs.b2b < 0 ? `-${fmtWon(Math.abs(chRevs.b2b))}` : fmtWon(chRevs.b2b);
                     b2bChipEl.className = 'mt-0.5 text-base sm:text-lg font-bold font-mono text-slate-900 leading-tight';
                     setChipSub('salesChipB2bSub', 'B2B 매출 원장 기준', 'text-slate-500');
+                }
+                if (sp.manual_sales_status === 'MANUAL_SALES_STALE') {
+                    setChipSub('salesChipB2bSub', 'Drive 조회 실패 · 마지막 확인 자료', 'text-amber-700');
                 }
             }
 
@@ -18614,7 +18622,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
         const MS_VAT_LABELS = {
             unverified: '미확정',
             included: '부가세 포함',
-            excluded: '부가세 별도 (세액 자동가산 안함)',
+            excluded: '부가세 별도 (집계 시 10% 가산)',
             exempt: '면세'
         };
         const MS_EVIDENCE_LABELS = {
@@ -18905,7 +18913,9 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                     pill: '원장 입력 가능 · 게시 반영 대기',
                     bannerClass: 'rounded-xl border border-indigo-200 bg-indigo-50/70 px-3.5 py-2.5 text-[11px] text-indigo-900 space-y-1',
                     headline: '원장 입력 가능 · 저장 후 대시보드 반영 대기',
-                    body: '판매기록을 저장하면 수기 매출 원장에 보관되며, 공개 매출·현금흐름·재고에는 자동 합산되지 않고 대시보드 게시 반영 대기 상태로 유지됩니다.',
+                    body: storageMode === 'drive'
+                        ? '저장한 기록은 다음 게시에서 판매일 기준 B2B 매출과 월 손익에 반영됩니다. 부가세 미확인 기록은 구분을 확인한 뒤 반영됩니다.'
+                        : '판매기록을 저장하면 수기 매출 원장에 보관되며, 공개 매출·현금흐름·재고에는 자동 합산되지 않고 대시보드 게시 반영 대기 상태로 유지됩니다.',
                     techSummary
                 };
             }
@@ -19292,6 +19302,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             setVal('msFormOrderDiscountAmt', '0');
             setVal('msFormOrderDiscountMode', 'unallocated');
             setVal('msFormShippingAmt', '0');
+            setVal('msFormLogisticsAmt', '');
             setVal('msFormVatStatus', 'unverified');
             setVal('msFormMemo', '');
             setVal('msFormReason', '');
@@ -19369,6 +19380,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             const allocStatus = sale.order_discount?.allocation_status === 'allocated' ? 'allocated' : 'unallocated';
             setVal('msFormOrderDiscountMode', allocStatus);
             setVal('msFormShippingAmt', String(sale.shipping_amount ?? 0));
+            setVal('msFormLogisticsAmt', String(sale.logistics_amount ?? ''));
             setVal('msFormVatStatus', sale.vat_status || 'unverified');
             setVal('msFormMemo', sale.memo || '');
             setVal('msFormReason', '');
@@ -19870,6 +19882,9 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
 
             const shippingAmt = parseStrictIntMoney(document.getElementById('msFormShippingAmt')?.value || '0', '배송비', false);
             const vatStatus = document.getElementById('msFormVatStatus')?.value || 'unverified';
+            if (vatStatus === 'unverified') {
+                throw new Error('VAT 구분을 선택하세요. 선택하지 않은 기록은 매출 합계에 반영되지 않습니다.');
+            }
             const memo = (document.getElementById('msFormMemo')?.value || '').trim();
 
             const evidenceRefs = [];
@@ -19899,6 +19914,8 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                 }
             };
             if (memo) payload.memo = memo;
+            const logistics = document.getElementById('msFormLogisticsAmt')?.value;
+            if (logistics) payload.logistics_amount = parseStrictIntMoney(logistics, '물류비', false);
 
             if (msState.formMode === 'update') {
                 const reason = (document.getElementById('msFormReason')?.value || '').trim();
@@ -20027,7 +20044,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                     }
                     return;
                 }
-                if (res.status >= 500) {
+                if (res.status >= 500 || (res.status === 409 && json.code === 'MANUAL_SALES_DRIVE_CONFLICT')) {
                     // 결과 불명(503/500): 동일 key·불변 본문·입력 잠금 유지
                     msUpdatePendingOperationState({ state: 'unknown' });
                     syncManualSalesRecoveryUI((json.message || `${msOpLabel(opInfo.operation)} 처리 중 일시 오류가 발생했습니다.`) + ' 먼저 "처리 결과 확인"을 누르거나 "같은 요청 다시 시도"로 동일 요청만 안전하게 재시도하세요.');

@@ -301,3 +301,10 @@
 3. 이유: 사용자 결정·배포 승인(12-07).
 4. 확인: 로컬 전체 가드 `cf11_20261207` 종료 0(374/686/226), 실제 저장 매칭 3건 대조(1행만 변경), 배포 후보 격리 사본 시험 45 OK.
 5. 주의: 롤백 bc49668. 미릴리스 00 C-7·01 수기 매출 구간 제외.
+
+## 2026-12-07 — 릴리스: 01 S-4 수기 매출 관리(Drive 저장·B2B 합산)
+1. 변경: 관리자 수기 매출 관리를 Drive 저장으로 사용 가능하게 함. VAT 구분 필수 선택, 물류비 입력칸, 매출 탭 B2B 표시.
+2. 파일: `app.py`, `manual_sales_drive.py`(신규), `manual_sales_routes.py`, `manual_sales_service.py`, `google_apps_script_bridge.gs`. 합산 계산·게시는 PC 08:30 쪽.
+3. 이유: 사용자 요청·릴리스 승인(12-07). Apps Script 는 `ManualSales.gs` 추가 + 분기, 배포 버전 9(되돌리기 8). Render 환경값 `MANUAL_SALES_ENABLED`, `MANUAL_SALES_STORAGE_MODE=drive`.
+4. 확인: 로컬 전체 가드 `s4_review_20261207` 종료 0(374/687/226), 배포 후보 격리 사본 시험 49 OK(네트워크 차단)·기동 200·화면 스크립트 문법 통과, Drive 읽기 0건.
+5. 주의: 롤백 6e707f5. 미릴리스 00 C-7 구간 제외.
