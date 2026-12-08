@@ -5124,7 +5124,7 @@ HTML_TEMPLATE = r"""
     {% endif %}
 
     <!-- 메인 대시보드 컨테이너 -->
-    <main class="{{ 'p-3 w-full space-y-3 flex-1' if is_share_mode else 'max-w-7xl mx-auto px-4 py-4 flex-1 w-full space-y-3' }}">
+    <main class="{{ 'p-3 w-full space-y-3 flex-1' if is_share_mode else 'px-4 py-4 flex-1 w-full space-y-3' }}">
 
         {% if not is_share_mode %}
         <!-- 4대 메인 탭 네비게이션 (모바일 가로 스크롤 지원 & PIN 기반 보안 잠금) -->
