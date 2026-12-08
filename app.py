@@ -13312,6 +13312,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
 
         function setCashflowMonth(month) {
             currentCashflowMonth = month;
+            renderFoodReview();
             ['all', '2026-09', '2026-10', '2026-11'].forEach(m => {
                 const btn = document.getElementById('cfMonthBtn_' + m);
                 if (btn) {
@@ -17117,10 +17118,11 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                 settlements.settlement_due_status === 'SETTLEMENT_DUE_STALE' ? '약정일 이전 사본 사용' : '';
             const bundleNotice = settlements.settlement_bundle_status === 'SETTLEMENT_BUNDLE_UNCONNECTED' ? '묶음 확정 미연결' :
                 settlements.settlement_bundle_status === 'SETTLEMENT_BUNDLE_STALE' ? '묶음 확정 이전 사본 사용' : '';
-            const reviewCount = foodReviewCounts(d).invoice;
+            const reviewParties = foodMonthRows((settlements.invoice_unclassified || []).filter(row => !foodDecisionFor(row, 'invoice'))).length;
+            const reviewButton = reviewParties ? `<button type="button" class="underline font-bold" onclick="openFoodReview('invoice')">미분류 계산서 거래처 ${reviewParties}곳 확인필요 · 분류하기</button>` : '';
             const matchNotice = settlements.manual_match_status === 'SETTLEMENT_MATCH_STALE' ? '수동 매칭 이전 사본 사용' :
                 settlements.manual_match_status === 'SETTLEMENT_MATCH_UNCONNECTED' ? 'PC 수동 매칭 미연결' : '';
-            const notice = `<p class="px-2 py-1 text-xs text-amber-800">${[dueNotice, bundleNotice, matchNotice, reviewCount ? `미분류 계산서 ${reviewCount}건 확인필요` : ''].filter(Boolean).join(' · ')}</p>`;
+            const notice = `<p class="px-2 py-1 text-xs text-amber-800">${[dueNotice, bundleNotice, matchNotice, reviewButton].filter(Boolean).join(' · ')}</p>`;
             if (currentCashflowMonth !== 'all') rows = rows.filter(row => String(row.issue_date || '').startsWith(currentCashflowMonth));
             if (badge) badge.innerText = rows.length + '건';
             if (!rows.length) { box.innerHTML = notice + '<p class="py-6 text-center text-xs text-slate-500">해당 월 계산서가 없습니다.</p>'; return; }
@@ -17226,11 +17228,17 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             foodReviewKind = null;
             document.getElementById('foodReviewPanel').classList.add('hidden');
         }
+        // 계산서 목록은 선택한 월에 발행이 있는 거래처만 보여 준다. 분류는 거래처 전체에 적용된다.
+        function foodMonthRows(rows) {
+            return currentCashflowMonth === 'all' ? rows :
+                rows.filter(row => (row.issue_dates || []).some(date => String(date).startsWith(currentCashflowMonth)));
+        }
         function foodReviewItems() {
             const data = currentDashboardData || {};
             const rows = foodReviewKind === 'bank' ? ((data.unclassified || {}).transactions || []) :
                 ((data.settlements || {}).invoice_unclassified || []);
-            return rows.filter(row => !foodDecisionFor(row, foodReviewKind));
+            const open = rows.filter(row => !foodDecisionFor(row, foodReviewKind));
+            return foodReviewKind === 'bank' ? open : foodMonthRows(open);
         }
         function renderFoodReview() {
             if (!foodReviewKind) return;
@@ -17239,7 +17247,8 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             document.getElementById('foodReviewConnection').textContent = connected ? '' : 'PC 계산 미연결';
             const counts = foodReviewCounts(currentDashboardData);
             document.getElementById('foodReviewTitle').textContent =
-                (foodReviewKind === 'bank' ? '미분류 은행 거래 ' + counts.bank : '미분류 계산서 ' + counts.invoice) + '건';
+                foodReviewKind === 'bank' ? '미분류 은행 거래 ' + counts.bank + '건' :
+                    '미분류 계산서 · ' + (currentCashflowMonth === 'all' ? '전체 기간' : Number(currentCashflowMonth.slice(5)) + '월') + ' 거래처 ' + rows.length + '곳';
             document.getElementById('foodReviewStatus').textContent =
                 foodReviewLoadState === 'failed' ? '분류 저장소 연결 실패 · 변경은 저장할 수 없습니다.' :
                 [counts.done ? `저장한 분류 ${counts.done}건은 목록에서 정리했습니다.` : '',
@@ -17251,7 +17260,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                 const scope = foodReviewKind === 'bank' ? '은행 1건 또는 거래처 전체' : '거래처 전체';
                 return `<div class="rounded-lg border p-2 text-xs min-w-0 break-words">
                     <div class="font-semibold">${escapeHtml(row.customer || '')} · ${escapeHtml(row.date || (row.issue_dates || []).join(', ') || '')} · ${escapeHtml(amount)}</div>
-                    <div class="text-slate-500">${escapeHtml(foodReviewKind === 'bank' ? (row.description || row.reason || '') : (row.kind || '') + ' ' + row.count + '건')} · ${scope}</div>
+                    <div class="text-slate-500">${escapeHtml(foodReviewKind === 'bank' ? (row.description || row.reason || '') : (row.kind || '') + ' 전체 기간 ' + row.count + '건 합계')} · ${scope}</div>
                     ${isAdminMode ? `<div class="flex flex-wrap gap-1 mt-2 items-center">
                         <select data-food-scope="${index}" class="border rounded p-1 max-w-full"><option value="party">거래처 전체</option>${foodReviewKind === 'bank' ? '<option value="bank">은행 거래 1건</option>' : ''}</select>
                         <input data-food-purpose="${index}" placeholder="식품 용도 (포함 시 필수)" maxlength="120" class="border rounded p-1 min-w-0 flex-1">
