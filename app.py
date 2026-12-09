@@ -2610,8 +2610,8 @@ SHARE_INVENTORY_TEMPLATE = '''<!doctype html>
 
 _MASTER_COST_CACHE = None
 
-def published_inventory_cost_map():
-    """Read the inventory-owned published prices without any network request."""
+def published_inventory_refresh():
+    """Read inventory metadata from the same published generation."""
     try:
         if is_generation_configured():
             reader = get_generation_reader()
@@ -2620,7 +2620,14 @@ def published_inventory_cost_map():
         else:
             path = get_effective_dashboard_data_path()
             data = json.loads(Path(path).read_text(encoding='utf-8')) if Path(path).is_file() else {}
-        refresh = (data.get('metadata') or {}).get('inventory_refresh') or {}
+        return (data.get('metadata') or {}).get('inventory_refresh') or {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def published_inventory_cost_map():
+    refresh = published_inventory_refresh()
+    try:
         if 'cost_map' not in refresh:
             return None  # older generation: local workbook remains the fallback
         value = refresh['cost_map']
@@ -2655,6 +2662,26 @@ def get_master_cost_map():
         app.logger.warning(f"Failed to load master costs: {e}")
         _MASTER_COST_CACHE = {}
     return _MASTER_COST_CACHE
+
+
+def gaemi_preparing_metrics(preparing, codes, current_stock):
+    if not isinstance(preparing, dict) or preparing.get('status') != 'ok':
+        return None
+    codes = {code.upper() for code in codes}
+    if not codes:
+        return None
+    totals = {}
+    for kind in ('general', 'coupang'):
+        values = preparing.get(kind)
+        if not isinstance(values, dict):
+            return None
+        quantities = [values.get(code, 0) for code in codes]
+        if any(type(quantity) is not int or quantity < 0 for quantity in quantities):
+            return None
+        totals[kind] = sum(quantities)
+    waiting = totals['general'] + totals['coupang']
+    available = current_stock - waiting
+    return dict(**totals, waiting=waiting, available=available, anomaly=available < 0)
 
 
 @app.route("/api/summary")
@@ -3059,6 +3086,7 @@ def get_summary():
     no_sales_stock_cost = 0 if cost_map else None
 
     master_summaries = []
+    gaemi_preparing = published_inventory_refresh().get("gaemi_preparing")
     total_gaemi_stock = 0
     total_coupang_stock = 0
     total_coupang_return_stock = 0
@@ -3429,6 +3457,8 @@ def get_summary():
             "gaemi_codes": m.get("gaemi_codes", []),
             "gaemi_filter": m.get("gaemi_filter", ""),
             "gaemi_total": g_total,
+            "gaemi_preparing": gaemi_preparing_metrics(gaemi_preparing,
+                (code for code, _ in get_matching_gaemi_items(m, gaemi)), g_total),
             "gaemi_details": g_details,
             "gaemi_lots": gaemi_lots,
             "csv_gaemi_lots": csv_gaemi_lots,
@@ -7743,7 +7773,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             'type':          { id: 'type',          label: '구분',             width: 68,  minWidth: 46,  thClass: 'text-center', tdClass: 'py-2 px-1.5 text-center' },
             'name':          { id: 'name',          label: '마스터 상품명',     width: 340, minWidth: 110, thClass: 'text-left', tdClass: 'py-2 px-2 text-left' },
             'total_stock':   { id: 'total_stock',   label: '총 가용재고',       width: 110,  minWidth: 68,  thClass: 'text-right font-bold text-slate-800 text-xs', tdClass: 'py-2 px-2 text-right font-mono font-bold text-xs text-slate-900' },
-            'gaemi_stock':   { id: 'gaemi_stock',   label: '개미창고(3PL)',     width: 140, minWidth: 85,  thClass: 'text-right font-semibold text-slate-700', tdClass: 'py-2 px-2 text-right text-slate-800' },
+            'gaemi_stock':   { id: 'gaemi_stock',   label: '개미 현재고',     width: 140, minWidth: 85,  thClass: 'text-right font-semibold text-slate-700', tdClass: 'py-2 px-2 text-right text-slate-800' },
             'gaemi_runway':  { id: 'gaemi_runway',  label: '개미 런웨이',       width: 96,  minWidth: 62,  thClass: 'text-center text-slate-600 text-[11px] font-semibold', tdClass: 'py-2 px-1.5 text-center font-mono text-slate-700 text-[11px]' },
             'coupang_stock': { id: 'coupang_stock', label: '쿠팡창고(실물)',    width: 98,  minWidth: 68,  thClass: 'text-right font-semibold text-slate-700', tdClass: 'py-2 px-2 text-right text-slate-800' },
             'coupang_runway':{ id: 'coupang_runway',label: '쿠팡 런웨이',       width: 96,  minWidth: 62,  thClass: 'text-center text-slate-600 text-[11px] font-semibold', tdClass: 'py-2 px-1.5 text-center font-mono text-slate-700 text-[11px]' },
@@ -7751,9 +7781,23 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             'total_runway':  { id: 'total_runway',  label: '통합 런웨이(D-Day)',width: 130, minWidth: 78,  thClass: 'text-center font-semibold text-slate-800', tdClass: 'py-2 px-1.5 text-center' }
         };
 
+        COLUMN_DEFS.gaemi_waiting = {id: 'gaemi_waiting', label: '개미 출고대기', width: 120, minWidth: 100,
+            thClass: 'text-right font-semibold text-slate-700', tdClass: 'py-2 px-2 text-right'};
+        COLUMN_DEFS.gaemi_available = {id: 'gaemi_available', label: '개미 가용재고', width: 110, minWidth: 90,
+            thClass: 'text-right font-semibold text-slate-700', tdClass: 'py-2 px-2 text-right'};
+
+        function gaemiWaitingText(value) {
+            return value ? `${value.waiting.toLocaleString()}개 (일반 ${value.general.toLocaleString()} · 쿠팡 ${value.coupang.toLocaleString()})` : '확인 불가';
+        }
+        function gaemiAvailableText(value) {
+            if (!value) return '확인 불가';
+            const units = `${value.available.toLocaleString()}개`;
+            return value.anomaly ? `<span class="font-semibold text-red-700">${units} · 이상</span>` : units;
+        }
+
         const DEFAULT_COLUMN_ORDER = [
             'no', 'status', 'type', 'name',
-            'total_stock', 'gaemi_stock', 'gaemi_runway',
+            'total_stock', 'gaemi_stock', 'gaemi_waiting', 'gaemi_available', 'gaemi_runway',
             'coupang_stock', 'coupang_runway',
             'total_sales', 'total_runway'
         ];
@@ -7770,6 +7814,10 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             const savedOrder = localStorage.getItem(COL_ORDER_STORAGE_KEY);
             if (savedOrder) {
                 const parsed = JSON.parse(savedOrder);
+                if (Array.isArray(parsed) && parsed.includes('gaemi_stock') &&
+                    !parsed.includes('gaemi_waiting') && !parsed.includes('gaemi_available')) {
+                    parsed.splice(parsed.indexOf('gaemi_stock') + 1, 0, 'gaemi_waiting', 'gaemi_available');
+                }
                 if (
                     Array.isArray(parsed) &&
                     parsed.length === DEFAULT_COLUMN_ORDER.length &&
@@ -8681,8 +8729,10 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                             : `<div class="text-[10px] text-slate-400">전체 창고 합산</div>`}
                     </div>
                     <div class="bg-slate-50/70 border border-slate-200 rounded-xl px-3 py-2">
-                        <div class="text-[10px] font-semibold text-slate-500">개미창고(3PL)</div>
+                        <div class="text-[10px] font-semibold text-slate-500">개미 현재고</div>
                         <div class="font-bold font-mono text-sm text-slate-900 mt-0.5">${m.gaemi_total.toLocaleString()}개</div>
+                        <div class="text-[11px]">출고대기 ${gaemiWaitingText(m.gaemi_preparing)}</div>
+                        <div class="text-[11px]">가용재고 ${gaemiAvailableText(m.gaemi_preparing)}</div>
                         <div class="text-[10px] text-slate-500 truncate">런웨이 ${escapeHtml(m.gaemi_runway_str)}</div>
                     </div>
                     <div class="bg-slate-50/70 border border-slate-200 rounded-xl px-3 py-2">
@@ -9472,7 +9522,8 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                     ${m.in_transit_qty > 0 ? `<span class="text-[11px] text-teal-700">${m.inbound_state === 'delayed' ? '입고 지연' : m.inbound_state === 'manual_review' ? '입고 확인 필요' : '입고 예정'} +${number(m.in_transit_qty)}개</span>` : ''}</div>
                     <div class="mobile-metrics text-slate-600">
                         <div><p class="text-[11px]">가용재고 합계</p><strong class="text-base text-slate-900">${number(stock)}개</strong>
-                        <p class="text-[11px]">개미 ${number(m.gaemi_total)} / 쿠팡 ${isCoupangLinked(m) ? number(m.coupang_physical_total) : '미연결'}</p>
+                        <p class="text-[11px]">개미 현재고 ${number(m.gaemi_total)} / 쿠팡 ${isCoupangLinked(m) ? number(m.coupang_physical_total) : '미연결'}</p>
+                        <p class="text-[11px]">개미 출고대기 ${gaemiWaitingText(m.gaemi_preparing)} · 가용재고 ${gaemiAvailableText(m.gaemi_preparing)}</p>
                         ${includeReturnsInTotal && m.coupang_return_physical_total > 0 ? `<p class="text-[11px]">반품 포함 +${number(m.coupang_return_physical_total)}개</p>` : ''}</div>
                         <div><p class="text-[11px]">런웨이 (소진일수)</p><strong class="text-base text-slate-900">${escapeHtml(m.total_runway_str || '—')}</strong>
                         <p class="text-[11px]">7일 / 30일 출고 ${shouldMaskSalesCell(m) ? '미집계' : number(m.total_sales_7d) + '개 / ' + number(m.total_sales_30d) + '개'}</p></div>
@@ -9714,6 +9765,10 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                                 ${expBadgeHtml}
                             </td>
                         `;
+                    } else if (colId === 'gaemi_waiting') {
+                        html += `<td class="${col.tdClass}">${gaemiWaitingText(m.gaemi_preparing)}</td>`;
+                    } else if (colId === 'gaemi_available') {
+                        html += `<td class="${col.tdClass}">${gaemiAvailableText(m.gaemi_preparing)}</td>`;
                     } else if (colId === 'gaemi_runway') {
                         html += `<td class="${col.tdClass} overflow-hidden">${gaemiRunwayHtml}</td>`;
                     } else if (colId === 'coupang_stock') {
@@ -9852,6 +9907,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                                 <div class="bg-white border border-dashed border-slate-300 rounded-xl px-3.5 py-4 text-center space-y-2">
                                     <div class="text-xs font-semibold text-slate-700">연결된 쿠팡 윙 번들 옵션이 없습니다.</div>
                                     <div class="text-[11px] text-slate-500">개미창고(3PL) <strong>${m.gaemi_total.toLocaleString()}개</strong> · 쿠팡외 7일 <strong>${displayInventoryMetric(m.other_sales_7d)}개</strong> — 전체 세부내역은 상단 <strong>세부정보보기</strong>에서 확인하세요.</div>
+                                    <div class="text-[11px]">개미 출고대기 ${gaemiWaitingText(m.gaemi_preparing)} · 가용재고 ${gaemiAvailableText(m.gaemi_preparing)}</div>
                                     ${isAdminMode ? `
                                         <div>
                                             <button type="button" data-prod-id="${detailIdEsc}" onclick="event.stopPropagation(); openCodeMappingModal(this.dataset.prodId)" class="inline-flex items-center gap-1 px-2.5 py-1 bg-white hover:bg-slate-50 border border-slate-300 text-slate-700 rounded-lg text-[11px] font-semibold">
