@@ -19,9 +19,13 @@ def validate_snapshots(data,allowed):
             rows=item if name=='gaemi' else [item]
             if not isinstance(rows,list) or not rows:raise ValueError('invalid_inventory_lots')
             for row in rows:
-                if not isinstance(row,dict) or set(row)!=fields:raise ValueError('invalid_inventory_row')
+                optional = {'storage_fee_month_won'} if name == 'coupang' else set()
+                if not isinstance(row,dict) or set(row)-optional!=fields:raise ValueError('invalid_inventory_row')
                 for key,value in row.items():
-                    if key in ('stock','inbound','sales_7d','sales_30d','doc','days_left'):
+                    if key == 'storage_fee_month_won':
+                        if value is not None and (type(value) is not int or not 0 <= value <= 1000000000):
+                            raise ValueError('invalid_inventory_storage_fee')
+                    elif key in ('stock','inbound','sales_7d','sales_30d','doc','days_left'):
                         if value is None and key in ('days_left','sales_7d','sales_30d','doc'):continue
                         if type(value) is not int or abs(value)>1000000000:raise ValueError('invalid_inventory_quantity')
                     elif key=='is_return':
