@@ -2285,6 +2285,31 @@ def _inventory_scale(value, multiplier):
     return None if value is None else value * multiplier
 
 
+def coupang_storage_fee(value):
+    """The export reports whole won. Wing '-' means none (0); blanks and malformed cells stay unknown."""
+    if isinstance(value, str) and value.strip() == '-':
+        return 0
+    if type(value) is int:
+        return value if 0 <= value <= 1000000000 else None
+    if type(value) is float:
+        return int(value) if 0 <= value <= 1000000000 and value.is_integer() else None
+    if not isinstance(value, str):
+        return None
+    match = re.fullmatch(r'((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+))(?:\.0+)?(?:\s*원)?', value.strip())
+    if not match:
+        return None
+    digits = match[1].replace(',', '').lstrip('0') or '0'
+    return coupang_storage_fee(int(digits)) if len(digits) <= 10 else None
+
+
+def linked_coupang_storage_fee(options, inventory):
+    ids = {str(option.get('id', '')).strip() for option in options}
+    amounts = [inventory[oid].get('storage_fee_month_won') for oid in ids if oid in inventory]
+    if not amounts or any(value is None for value in amounts):
+        return None
+    return sum(amounts)
+
+
 def parse_coupang_rows(rows):
     """
     쿠팡 파일: 등록상품 ID, 옵션 ID, 등록상품명, 옵션명, 상품등급(G열: NEW / 반품...), 판매가능재고 (실시간 기준), 입고예정재고, 최근 판매수량(지난 7일, 지난 30일), 예상 소진일(DOC)
@@ -2356,6 +2381,8 @@ def parse_coupang_rows(rows):
     if not found_doc:
         col_doc = next((i for i, hc in enumerate(headers_compact) if "소진일" in hc), 14)
 
+    col_fee = next((i for i, h in enumerate(headers_compact)
+                    if h == "이번달누적보관료(전일자기준)"), -1)
     col_sku = next((i for i, hc in enumerate(headers_compact) if "SKUID" in hc.upper()), -1)
     col_winner = next((i for i, hc in enumerate(headers_compact) if "아이템위너" in hc), -1)
 
@@ -2438,6 +2465,9 @@ def parse_coupang_rows(rows):
             "doc": doc,
             "updated_at": updated_label
         }
+
+        if col_fee >= 0:
+            coupang_dict[oid]["storage_fee_month_won"] = coupang_storage_fee(r[col_fee]) if col_fee < len(r) else None
 
     return coupang_dict
 
@@ -3097,6 +3127,7 @@ def get_summary():
     total_other_30d = 0
     total_sales_7d = 0
     total_sales_30d = 0
+    total_daily_sales = total_coupang_daily = total_other_daily = 0
 
     urgent_order_count = 0       # 🔴 긴급 발주 (리드타임 미만 / 결품)
     order_prepare_count = 0      # 🟡 발주 준비 (안전재고 버퍼 구간)
@@ -3204,6 +3235,9 @@ def get_summary():
                 other_daily = round(o_daily_30, 2)
 
             daily_sales = round(coupang_daily + other_daily, 2)
+            total_daily_sales = _inventory_add(total_daily_sales, daily_sales)
+            total_coupang_daily = _inventory_add(total_coupang_daily, coupang_daily)
+            total_other_daily = _inventory_add(total_other_daily, other_daily)
 
             total_gaemi_stock += g_total
             total_coupang_stock += c_physical_total
@@ -3406,6 +3440,7 @@ def get_summary():
             total_sales_7d = _inventory_add(total_sales_7d, m_sales_7d)
             total_sales_30d = _inventory_add(total_sales_30d, m_sales_30d)
             daily_sales = coupang_daily = other_daily = None
+            total_daily_sales = total_coupang_daily = total_other_daily = None
             total_runway = gaemi_runway = coupang_runway = effective_runway = None
             total_runway_str = gaemi_runway_str = coupang_runway_str = effective_runway_str = "미산출"
             effective_total_stock = master_physical_total + in_transit_qty
@@ -3484,6 +3519,7 @@ def get_summary():
             "coupang_return_sales_7d": c_return_sales_7d,
             "coupang_return_sales_30d": c_return_sales_30d,
             "coupang_bundle_groups": coupang_bundle_groups,
+            "coupang_storage_fee_month_won": linked_coupang_storage_fee(option_details, coupang),
             "has_coupang_return": bool(c_return_physical_total > 0 or any(o.get("is_return") for o in option_details)),
             "master_physical_total": master_physical_total,
             "coupang_sales_7d": c_sales_7d,
@@ -3561,6 +3597,9 @@ def get_summary():
             "total_other_30d": total_other_30d,
             "total_sales_7d": total_sales_7d,
             "total_sales_30d": total_sales_30d,
+            "total_daily_sales": total_daily_sales,
+            "total_coupang_daily": total_coupang_daily,
+            "total_other_daily": total_other_daily,
             "urgent_order_count": urgent_order_count,
             "order_prepare_count": order_prepare_count,
             "coupang_transfer_count": coupang_transfer_count,
@@ -5558,11 +5597,10 @@ HTML_TEMPLATE = r"""
                     <span class="text-slate-400 text-[11px]">(개미 <span id="statGaemiStock" class="font-mono text-slate-700">0</span> + 쿠팡 <span id="statCoupangStock" class="font-mono text-slate-700">0</span><span id="statCoupangReturnWrap" class="hidden text-slate-500 font-medium"> · 🔄 반품 <span id="statCoupangReturnStock">0개</span></span>)</span>
                 </div>
                 <span class="text-slate-200 hidden sm:inline">|</span>
-                <div class="flex items-center space-x-1.5">
-                    <span class="text-slate-500 whitespace-nowrap">출고</span>
-                    <span id="statTotalSales7d" class="font-bold font-mono text-slate-900 whitespace-nowrap">7일 0개</span>
-                    <span class="text-slate-400 text-[11px]">/ 30일 <span id="statTotalSales30d" class="font-mono text-slate-700 whitespace-nowrap">0개</span></span>
-                    <span id="statSalesSubtext" class="text-slate-400 text-[11px] hidden lg:inline"></span>
+                <div class="flex flex-wrap items-center gap-x-1.5">
+                    <span class="text-slate-500 whitespace-nowrap">일평균 출고</span>
+                    <span id="statTotalDailySales" class="font-bold font-mono text-slate-900 text-sm whitespace-nowrap">0개</span>
+                    <span class="text-slate-400 text-[11px]">(개미 <span id="statGaemiDailySales" class="font-mono text-slate-700">0개</span> + 쿠팡 <span id="statCoupangDailySales" class="font-mono text-slate-700">0개</span>)</span>
                 </div>
             </div>
             <span class="text-[11px] text-slate-400">7일(60%)+30일(40%) 가중 일평균 · 위험도순</span>
@@ -7772,19 +7810,25 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             'status':        { id: 'status',        label: '발주 권고 · 조치',  width: 230, minWidth: 104, thClass: 'text-center', tdClass: 'py-2 px-1.5 text-center' },
             'type':          { id: 'type',          label: '구분',             width: 68,  minWidth: 46,  thClass: 'text-center', tdClass: 'py-2 px-1.5 text-center' },
             'name':          { id: 'name',          label: '마스터 상품명',     width: 340, minWidth: 110, thClass: 'text-left', tdClass: 'py-2 px-2 text-left' },
-            'total_stock':   { id: 'total_stock',   label: '총 가용재고',       width: 110,  minWidth: 68,  thClass: 'text-right font-bold text-slate-800 text-xs', tdClass: 'py-2 px-2 text-right font-mono font-bold text-xs text-slate-900' },
+            'total_stock':   { id: 'total_stock',   label: '총 가용재고',       width: 110,  minWidth: 68,  thClass: 'text-right font-bold text-slate-800 text-xs', tdClass: 'py-2 px-2 text-right font-mono text-xs text-slate-900' },
             'gaemi_stock':   { id: 'gaemi_stock',   label: '개미 현재고',     width: 140, minWidth: 85,  thClass: 'text-right font-semibold text-slate-700', tdClass: 'py-2 px-2 text-right text-slate-800' },
-            'gaemi_runway':  { id: 'gaemi_runway',  label: '개미 런웨이',       width: 96,  minWidth: 62,  thClass: 'text-center text-slate-600 text-[11px] font-semibold', tdClass: 'py-2 px-1.5 text-center font-mono text-slate-700 text-[11px]' },
+            'gaemi_runway':  { id: 'gaemi_runway',  label: '개미 런웨이',       width: 96,  minWidth: 62,  thClass: 'text-center text-slate-600 text-[11px] font-semibold', tdClass: 'py-2 px-1.5 text-center font-mono font-bold text-slate-800 text-[11px]' },
             'coupang_stock': { id: 'coupang_stock', label: '쿠팡창고(실물)',    width: 98,  minWidth: 68,  thClass: 'text-right font-semibold text-slate-700', tdClass: 'py-2 px-2 text-right text-slate-800' },
-            'coupang_runway':{ id: 'coupang_runway',label: '쿠팡 런웨이',       width: 96,  minWidth: 62,  thClass: 'text-center text-slate-600 text-[11px] font-semibold', tdClass: 'py-2 px-1.5 text-center font-mono text-slate-700 text-[11px]' },
-            'total_sales':   { id: 'total_sales',   label: '출고량 (7일/30일)', width: 152, minWidth: 96,  thClass: 'text-right font-semibold text-slate-800', tdClass: 'py-2 px-2 text-right font-mono font-semibold text-slate-800' },
+            'coupang_runway':{ id: 'coupang_runway',label: '쿠팡 런웨이',       width: 96,  minWidth: 62,  thClass: 'text-center text-slate-600 text-[11px] font-semibold', tdClass: 'py-2 px-1.5 text-center font-mono font-bold text-slate-800 text-[11px]' },
+            'total_sales':   { id: 'total_sales',   label: '출고량 (일평균)', width: 152, minWidth: 96,  thClass: 'text-right font-semibold text-slate-800', tdClass: 'py-2 px-2 text-right font-mono text-slate-800' },
             'total_runway':  { id: 'total_runway',  label: '통합 런웨이(D-Day)',width: 130, minWidth: 78,  thClass: 'text-center font-semibold text-slate-800', tdClass: 'py-2 px-1.5 text-center' }
         };
 
         COLUMN_DEFS.gaemi_waiting = {id: 'gaemi_waiting', label: '개미 출고대기', width: 120, minWidth: 100,
             thClass: 'text-right font-semibold text-slate-700', tdClass: 'py-2 px-2 text-right'};
         COLUMN_DEFS.gaemi_available = {id: 'gaemi_available', label: '개미 가용재고', width: 110, minWidth: 90,
-            thClass: 'text-right font-semibold text-slate-700', tdClass: 'py-2 px-2 text-right'};
+            thClass: 'text-right font-semibold text-slate-700', tdClass: 'py-2 px-2 text-right font-mono font-bold text-slate-900'};
+
+        function coupangStorageFeeHtml(m) {
+            const fee = m.coupang_storage_fee_month_won;
+            if (!Number.isFinite(fee) || fee <= 0) return '';
+            return `<div class="mt-0.5 text-[11px] text-amber-800"><strong>보관비 발생</strong><br>이번 달 누적 ${fee.toLocaleString('ko-KR')}원(전일 기준)</div>`;
+        }
 
         function gaemiWaitingText(value) {
             return value ? `${value.waiting.toLocaleString()}개 (일반 ${value.general.toLocaleString()} · 쿠팡 ${value.coupang.toLocaleString()})` : '확인 불가';
@@ -8739,6 +8783,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                         <div class="text-[10px] font-semibold text-slate-500">쿠팡(실물)</div>
                         <div class="font-bold font-mono text-sm text-slate-900 mt-0.5">${m.coupang_physical_total.toLocaleString()}개</div>
                         <div class="text-[10px] text-slate-500 truncate">${m.coupang_package_total.toLocaleString()}세트 · ${escapeHtml(m.coupang_runway_str)}</div>
+                        ${coupangStorageFeeHtml(m)}
                         ${retPhysTot > 0
                             ? `<div class="text-[10px] font-medium text-slate-500 truncate mt-0.5">🔄 반품 ${retPhysTot.toLocaleString()}개 (${retPkgTot.toLocaleString()}세트)</div>`
                             : ''}
@@ -9429,24 +9474,15 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                         elTotalStockCost.title = '총 가용재고 실물 원가 미산출';
                     }
                 }
-                const elSales7 = document.getElementById('statTotalSales7d');
-                if (elSales7) {
-                    const v7 = inventoryMetric(data.stats.total_sales_7d);
-                    elSales7.innerText = v7 === null ? '7일 미산출' : `7일 ${v7.toLocaleString()}개`;
-                }
-                const elSales30 = document.getElementById('statTotalSales30d');
-                if (elSales30) {
-                    const v30 = inventoryMetric(data.stats.total_sales_30d);
-                    elSales30.innerText = v30 === null ? '미산출' : `${v30.toLocaleString()}개`;
-                }
-                const elSalesSub = document.getElementById('statSalesSubtext');
-                if (elSalesSub) {
-                    const c7Text = displayInventoryMetric(data.stats.total_coupang_7d);
-                    const c30Text = displayInventoryMetric(data.stats.total_coupang_30d);
-                    const o7Text = displayInventoryMetric(data.stats.total_other_7d);
-                    const o30Text = displayInventoryMetric(data.stats.total_other_30d);
-                    elSalesSub.innerText = `(쿠팡 7일 ${c7Text} / 30일 ${c30Text} + 타채널 7일 ${o7Text} / 30일 ${o30Text})`;
-                }
+                const elDailyTotal = document.getElementById('statTotalDailySales');
+                [[elDailyTotal, data.stats.total_daily_sales],
+                 [document.getElementById('statGaemiDailySales'), data.stats.total_other_daily],
+                 [document.getElementById('statCoupangDailySales'), data.stats.total_coupang_daily]
+                ].forEach(([el, value]) => {
+                    if (!el) return;
+                    const v = inventoryMetric(value);
+                    el.innerText = v === null ? '미산출' : `${v.toLocaleString(undefined, { maximumFractionDigits: 1 })}개`;
+                });
 
                 // 4. 하단 소스 상태 배지 및 재고 수집 상태 행 갱신
                 renderBottomSourceStatusBadges(data, currentDashboardData);
@@ -9524,6 +9560,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                         <div><p class="text-[11px]">가용재고 합계</p><strong class="text-base text-slate-900">${number(stock)}개</strong>
                         <p class="text-[11px]">개미 현재고 ${number(m.gaemi_total)} / 쿠팡 ${isCoupangLinked(m) ? number(m.coupang_physical_total) : '미연결'}</p>
                         <p class="text-[11px]">개미 출고대기 ${gaemiWaitingText(m.gaemi_preparing)} · 가용재고 ${gaemiAvailableText(m.gaemi_preparing)}</p>
+                        ${coupangStorageFeeHtml(m)}
                         ${includeReturnsInTotal && m.coupang_return_physical_total > 0 ? `<p class="text-[11px]">반품 포함 +${number(m.coupang_return_physical_total)}개</p>` : ''}</div>
                         <div><p class="text-[11px]">런웨이 (소진일수)</p><strong class="text-base text-slate-900">${escapeHtml(m.total_runway_str || '—')}</strong>
                         <p class="text-[11px]">7일 / 30일 출고 ${shouldMaskSalesCell(m) ? '미집계' : number(m.total_sales_7d) + '개 / ' + number(m.total_sales_30d) + '개'}</p></div>
@@ -9669,6 +9706,20 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                 // 통합 런웨이 프로그레스 바 시각화 (품목별/전역 기준 + 입고 예정 반영)
                 const effLt = m.effective_lead_time || 110;
                 const effPrep = m.effective_prepare_limit || 130;
+
+                // 개미/쿠팡 런웨이 막대: 개미는 통합과 같은 리드타임 기준, 쿠팡은 7일 이하 위험 · 14일 이하 주의
+                const channelRunwayBar = (days, label, urgent, warn) => {
+                    let color = 'bg-emerald-500';
+                    let percent = Math.min(100, Math.max(8, (days / Math.max(180, effPrep + 30)) * 100));
+                    if (m.metrics_available === false || days === null || days === undefined) { color = 'bg-slate-200'; percent = 0; }
+                    else if (label === '재고없음') { color = 'bg-rose-500'; percent = 8; }
+                    else if (label === '소진무') { color = 'bg-orange-500'; percent = 100; }
+                    else if (urgent(days)) color = 'bg-rose-500';
+                    else if (days <= warn) color = 'bg-amber-500';
+                    return `<div class="w-full max-w-[68px] h-1 bg-slate-200 rounded-full mx-auto mt-1 overflow-hidden"><div class="${color} h-full rounded-full" style="width: ${percent}%"></div></div>`;
+                };
+                gaemiRunwayHtml += channelRunwayBar(m.gaemi_runway, m.gaemi_runway_str, d => d < effLt, effPrep);
+                coupangRunwayHtml += channelRunwayBar(m.coupang_runway, m.coupang_runway_str, d => d <= 7, 14);
                 const metricsUnavailable = m.metrics_available === false;
                 const isStagnantTotal = (m.total_runway_str === '소진무');
                 const isOutOfStockTotal = (m.total_runway_str === '재고없음');
@@ -9761,7 +9812,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                     } else if (colId === 'gaemi_stock') {
                         html += `
                             <td class="${col.tdClass} overflow-hidden">
-                                <div class="font-bold font-mono">${m.gaemi_total.toLocaleString()}</div>
+                                <div class="font-mono">${m.gaemi_total.toLocaleString()}</div>
                                 ${expBadgeHtml}
                             </td>
                         `;
@@ -9789,6 +9840,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                                     <div class="font-bold font-mono">${m.coupang_physical_total.toLocaleString()}</div>
                                     ${m.coupang_package_total > 0 ? `<div class="text-[11px] text-slate-400 font-normal">(${m.coupang_package_total}세트)</div>` : ''}
                                     ${retBadgeHtml}
+                                    ${coupangStorageFeeHtml(m)}
                                 </td>
                             `;
                         }
@@ -9806,23 +9858,23 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                             html += `
                                 <td class="${col.tdClass} overflow-hidden">
                                     <div class="masked-cell-value text-transparent select-none" aria-hidden="true">
-                                        <div class="font-bold font-mono truncate">7일 ${s7Text} <span class="font-normal text-[10px]">/ 30일 ${s30Text}</span></div>
-                                        <div class="text-[11px] font-normal mt-0.5 truncate">가중 일평균 ${dailyText}</div>
+                                        <div class="font-bold font-mono text-sm truncate">일평균 ${dailyText}</div>
+                                        <div class="text-[10px] font-normal mt-0.5 truncate">7일 ${s7Text} / 30일 ${s30Text}</div>
                                     </div>
                                 </td>
                             `;
                         } else {
                             html += `
                                 <td class="${col.tdClass} overflow-hidden">
-                                    <div class="font-bold font-mono text-slate-900 truncate">7일 ${s7Text} <span class="text-slate-400 font-normal text-[10px]">/ 30일 ${s30Text}</span></div>
-                                    <div class="text-[11px] text-slate-400 font-normal mt-0.5 truncate">가중 일평균 ${dailyText}</div>
+                                    <div class="font-bold font-mono text-slate-900 text-sm truncate">일평균 ${dailyText}</div>
+                                    <div class="text-[10px] text-slate-400 font-normal mt-0.5 truncate">7일 ${s7Text} / 30일 ${s30Text}</div>
                                 </td>
                             `;
                         }
                     } else if (colId === 'total_runway') {
                         const totalRunwayBadge = isStagnantTotal
                             ? `<span class="inline-block px-1.5 py-0.2 rounded bg-orange-50 text-orange-800 border border-orange-200 font-semibold font-mono text-[10px] whitespace-nowrap" title="재고 보유 중 최근 7/30일 출고량 0">🔕 소진무</span>`
-                            : `<div class="font-bold font-mono text-[11px] ${isOutOfStockTotal && !hasInboundCover ? 'text-rose-600' : 'text-slate-800'} truncate">${escapeHtml(m.total_runway_str)}</div>`;
+                            : `<div class="font-mono text-[11px] ${isOutOfStockTotal && !hasInboundCover ? 'text-rose-600' : 'text-slate-800'} truncate">${escapeHtml(m.total_runway_str)}</div>`;
                         const inboundRunwaySub = (m.in_transit_qty > 0 && m.daily_sales > 0 && m.effective_runway)
                             ? `<div class="text-[11px] text-teal-700 font-semibold mt-0.5 truncate" title="입고 예정(+${m.in_transit_qty.toLocaleString()}개) 합산 기준 런웨이">입고포함 ${Math.floor(m.effective_runway)}일</div>`
                             : '';
@@ -10062,27 +10114,27 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                 } else if (colId === 'name') {
                     footHtml += `<td class="py-2.5 px-2 text-left font-bold text-slate-900 truncate overflow-hidden">총 ${filtered.length}개 단품 (실물 합계)</td>`;
                 } else if (colId === 'total_stock') {
-                    footHtml += `<td class="py-2.5 px-2 text-right font-bold font-mono text-slate-900 text-xs overflow-hidden" title="단품 실물 기준 합계">${sumTotalStock.toLocaleString()}</td>`;
+                    footHtml += `<td class="py-2.5 px-2 text-right font-mono text-slate-900 text-xs overflow-hidden" title="단품 실물 기준 합계">${sumTotalStock.toLocaleString()}</td>`;
                 } else if (colId === 'gaemi_stock') {
-                    footHtml += `<td class="py-2.5 px-2 text-right font-bold font-mono text-slate-800 text-xs overflow-hidden">${sumGaemiStock.toLocaleString()}</td>`;
+                    footHtml += `<td class="py-2.5 px-2 text-right font-mono text-slate-800 text-xs overflow-hidden">${sumGaemiStock.toLocaleString()}</td>`;
                 } else if (colId === 'gaemi_runway') {
                     const avgGRunway = sumDailySales == null ? '미산출' : sumDailySales > 0 ? (sumGaemiStock / sumDailySales).toFixed(1) + '일' : (sumGaemiStock > 0 ? '소진무' : '-');
-                    footHtml += `<td class="py-2.5 px-1.5 text-center font-semibold font-mono text-slate-700 text-[11px] overflow-hidden">${avgGRunway}</td>`;
+                    footHtml += `<td class="py-2.5 px-1.5 text-center font-bold font-mono text-slate-800 text-[11px] overflow-hidden">${avgGRunway}</td>`;
                 } else if (colId === 'coupang_stock') {
                     footHtml += `<td class="py-2.5 px-2 text-right font-bold font-mono text-slate-800 text-xs overflow-hidden"><div>${sumCoupangStock.toLocaleString()}</div>${sumCoupangReturnStock > 0 ? `<div class="text-[11px] font-medium text-slate-500">🔄 반품 ${sumCoupangReturnStock.toLocaleString()}</div>` : ''}</td>`;
                 } else if (colId === 'coupang_runway') {
                     const avgCRunway = sumCoupangSales == null ? '미산출' : sumCoupangSales > 0 ? (sumCoupangStock / (sumCoupangSales / 7.0)).toFixed(1) + '일' : (sumCoupangStock > 0 ? '소진무' : '-');
-                    footHtml += `<td class="py-2.5 px-1.5 text-center font-semibold font-mono text-slate-700 text-[11px] overflow-hidden">${avgCRunway}</td>`;
+                    footHtml += `<td class="py-2.5 px-1.5 text-center font-bold font-mono text-slate-800 text-[11px] overflow-hidden">${avgCRunway}</td>`;
                 } else if (colId === 'total_sales') {
                     footHtml += `
-                        <td class="py-2.5 px-2 text-right font-bold font-mono text-slate-900 text-xs overflow-hidden">
-                            <div class="truncate">7일 ${displayInventoryMetric(sumTotalSales, '개')}</div>
-                            <div class="text-[10px] text-slate-500 font-normal truncate">30일 ${displayInventoryMetric(sumTotalSales30d, '개')}</div>
+                        <td class="py-2.5 px-2 text-right font-mono text-slate-900 text-xs overflow-hidden">
+                            <div class="font-bold text-sm truncate">일평균 ${displayInventoryMetric(sumDailySales == null ? null : Math.round(sumDailySales * 100) / 100, '개')}</div>
+                            <div class="text-[10px] text-slate-500 font-normal truncate">7일 ${displayInventoryMetric(sumTotalSales, '개')} / 30일 ${displayInventoryMetric(sumTotalSales30d, '개')}</div>
                         </td>
                     `;
                 } else if (colId === 'total_runway') {
                     const avgDoc = sumDailySales == null ? '미산출' : sumDailySales > 0 ? (sumTotalStock / sumDailySales).toFixed(1) + '일' : (sumTotalStock > 0 ? '소진무' : '재고없음');
-                    footHtml += `<td class="py-2.5 px-1.5 text-center font-bold text-slate-800 text-[11px] overflow-hidden truncate">평균 ${avgDoc}</td>`;
+                    footHtml += `<td class="py-2.5 px-1.5 text-center text-slate-800 text-[11px] overflow-hidden truncate">평균 ${avgDoc}</td>`;
                 } else {
                     footHtml += `<td class="py-2.5 px-1.5 text-center text-slate-400 overflow-hidden">-</td>`;
                 }
@@ -14974,7 +15026,8 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                     : '';
 
                 const showCapturedAt = info.capturedAt && info.capturedAt !== '-';
-                const showDetailNote = info.detailNote && info.detailNote !== '-';
+                // 상단 배지와 같은 문구는 반복하지 않는다 (실패·유지 사유는 계속 표시)
+                const showDetailNote = info.detailNote && info.detailNote !== '-' && info.detailNote !== info.stateLabel;
 
                 return `
                 <div class="${borderClass} rounded-xl p-2.5 flex flex-col justify-between space-y-1.5 shadow-2xs min-w-0">
@@ -18335,12 +18388,12 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                     const expensePolicy = activeData.expense_policy || {};
                     const expenseNames = {
                         C10_디자인마케팅: '디자인·마케팅비', C11_인쇄판촉: '인쇄·판촉물비',
-                        C13_입고운반용차: '입고·운반 용차비', C14_C20_개미창고: '개미창고 물류비',
+                        C13_입고운반용차: '입고·운반 용차비', C14_C20_개미창고: '개미창고 보관·입고비',
                         C15_위탁판매지급: '청춘농장 위탁판매 지급액', C16_해외송금수수료: '해외송금수수료',
-                        C22_월비용: '월비용', 개미창고_밀크런_내수: '밀크런 (개미창고 비용에 포함)'
+                        C22_월비용: '월비용'
                     };
                     for (const [key, amount] of Object.entries(expensePolicy)) {
-                        if (key === 'C08_대행수수료' || amount == null || amount === 0) continue;
+                        if (key === 'C08_대행수수료' || key === '개미창고_밀크런_내수' || amount == null || amount === 0) continue;
                         feeItems.push({ name: (expenseNames[key] || key) + ' · 비용 내역', code: key.split('_')[0], cost: amount, fee: 0 });
                     }
 
