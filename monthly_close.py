@@ -36,6 +36,8 @@ REASONS_KO = {
     'MONTH_NOT_COMPLETE': '월 손익 계산이 완료되지 않음',
     'AGENCY_STATEMENT_MISSING': '플랜디에이 정산서 없음',
     'PNL_XLSX_MISSING': '손익결산서 xlsx 없음',
+    'PRODUCT_LOGISTICS_MISSING': '미입력 물류비 확인 필요',
+    'PNL_XLSX_MISMATCH': '손익결산서 금액 또는 산정 기준 불일치',
     'CLOSE_ARCHIVE_UNAVAILABLE': '확정 보관소를 읽을 수 없음',
     'CLOSE_CANDIDATE_STALE': '확정 해제 후 새 결산 후보 생성 필요',
 }
@@ -71,6 +73,8 @@ def eligibility(row: dict, metadata: dict, statement_exists: bool) -> list[str]:
     if (row.get('expense_policy_status') != 'complete' or row.get('data_status') != 'settled'
             or row.get('provisional') or row.get('contribution_profit') is None):
         reasons.append('MONTH_NOT_COMPLETE')
+    if row.get('logistics_missing_count'):
+        reasons.append('PRODUCT_LOGISTICS_MISSING')
     coverage = metadata.get('upload_status') or {}
     for kind, code in (('bank', 'BANK_MONTH_END_MISSING'),
                        ('hometax_sales', 'HOMETAX_SALES_MONTH_END_MISSING'),
@@ -368,6 +372,26 @@ def hidden_row(month: str, code: str) -> dict:
                 close_error_code=code, close_reason_codes=[code], message=REASONS_KO[code])
 
 
+def _verify_reclassified_workbook(workbook: bytes, row: dict) -> None:
+    from openpyxl import load_workbook
+
+    try:
+        book = load_workbook(BytesIO(workbook), read_only=True, data_only=True)
+        try:
+            summary = book['월간손익']
+            totals = next(values for values in summary.values if values[0] == '전체 합계')
+            actual = (totals[1], totals[2], totals[4], totals[5])
+            expected = tuple(row.get(key) for key in ('revenue', 'cost', 'fees', 'contribution_profit'))
+            if (book['비용정책']['B3'].value == row['pnl_basis']
+                    and str(summary['A1'].value).startswith(row['month'] + ' ') and actual == expected):
+                return
+        finally:
+            book.close()
+    except (OSError, ValueError, KeyError, IndexError, StopIteration, zipfile.BadZipFile):
+        pass
+    raise CloseError('PNL_XLSX_MISMATCH')
+
+
 def confirm(store: CloseStore, row: dict, metadata: dict, workbook: bytes, *, root: Path = ROOT,
             now: datetime | None = None) -> dict:
     month = row['month']
@@ -383,6 +407,8 @@ def confirm(store: CloseStore, row: dict, metadata: dict, workbook: bytes, *, ro
         raise CloseError('archive_xlsx_too_large')
     if not zipfile.is_zipfile(BytesIO(workbook)):
         raise CloseError('archive_xlsx_invalid')
+    if row.get('pnl_basis') == 'purchase_logistics_v1':
+        _verify_reclassified_workbook(workbook, row)
     state = load_state(store, month)
     at = (now or datetime.now(timezone.utc)).astimezone(KST).isoformat()
     hashes, master_sha = evidence_hashes(row, metadata, root)

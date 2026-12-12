@@ -6101,7 +6101,7 @@ HTML_TEMPLATE = r"""
                 <!-- 카드 1: 순매출액 / 채널 기준 매출 -->
                 <div class="bg-white border border-slate-200 rounded-xl p-3.5 flex flex-col justify-between shadow-xs">
                     <div class="flex flex-wrap gap-2 items-center justify-between text-slate-500 text-[11px] font-semibold">
-                        <span id="pnlRevenueTitle">순매출액</span>
+                        <span id="pnlRevenueTitle">매출</span>
                         <div class="w-6 h-6 rounded-md bg-blue-50 text-blue-600 flex items-center justify-center">
                             <i class="fa-solid fa-sack-dollar text-xs"></i>
                         </div>
@@ -6115,7 +6115,7 @@ HTML_TEMPLATE = r"""
                 <!-- 카드 2: 매출원가 -->
                 <div class="bg-white border border-slate-200 rounded-xl p-3.5 flex flex-col justify-between shadow-xs">
                     <div class="flex flex-wrap gap-2 items-center justify-between text-slate-500 text-[11px] font-semibold">
-                        <span>매출원가</span>
+                        <span>원가</span>
                         <div class="w-6 h-6 rounded-md bg-rose-50 text-rose-600 flex items-center justify-center">
                             <i class="fa-solid fa-box-open text-xs"></i>
                         </div>
@@ -6123,13 +6123,14 @@ HTML_TEMPLATE = r"""
                     <div class="mt-1">
                         <div id="pnlCost" class="text-lg sm:text-xl font-black font-mono text-slate-900">0원</div>
                         <div class="text-[11px] text-slate-400 mt-0.5">비중: <span id="pnlCostRatioBadge" class="font-mono font-semibold text-slate-700">0%</span></div>
+                        <dl id="pnlCostBreakdown" class="mt-2 space-y-1 text-[11px] text-slate-600"></dl>
                     </div>
                 </div>
 
                 <!-- 카드 3: 판매수수료 및 정산비용 -->
                 <div class="bg-white border border-slate-200 rounded-xl p-3.5 flex flex-col justify-between shadow-xs">
                     <div class="flex flex-wrap gap-2 items-center justify-between text-slate-500 text-[11px] font-semibold">
-                        <span>정산비용·수수료</span>
+                        <span>비용</span>
                         <div class="w-6 h-6 rounded-md bg-amber-50 text-amber-600 flex items-center justify-center">
                             <i class="fa-solid fa-receipt text-xs"></i>
                         </div>
@@ -6137,6 +6138,7 @@ HTML_TEMPLATE = r"""
                     <div class="mt-1">
                         <div id="pnlFees" class="text-lg sm:text-xl font-black font-mono text-slate-900">0원</div>
                         <div class="text-[11px] text-slate-400 mt-0.5">비중: <span id="pnlFeeRatioBadge" class="font-mono font-semibold text-slate-700">0%</span></div>
+                        <dl id="pnlExpenseGroups" class="mt-2 space-y-1 text-[11px] text-slate-600"></dl>
                     </div>
                 </div>
 
@@ -6221,11 +6223,11 @@ HTML_TEMPLATE = r"""
                         <div class="py-3">
                             <div class="flex flex-wrap gap-2 items-center justify-between text-[11px] text-slate-500 mb-1.5">
                                 <span>매출액 대비 구성비</span>
-                                <span id="pnlStructureSummary">원가·정책비용 0% · 수수료 0% · 기여이익 0%</span>
+                                <span id="pnlStructureSummary">원가 0% · 비용 0% · 기여이익 0%</span>
                             </div>
                             <!-- 누적 스택 바 -->
                             <div class="w-full bg-slate-100 rounded-lg h-7 p-1 flex overflow-hidden gap-1">
-                                <div id="pnlBarCost" class="bg-rose-500 h-full text-[11px] text-white flex items-center justify-center font-mono font-bold transition-all duration-500" style="width: 25.8%" title="원가·정책비용">25.8%</div>
+                                <div id="pnlBarCost" class="bg-rose-500 h-full text-[11px] text-white flex items-center justify-center font-mono font-bold transition-all duration-500" style="width: 25.8%" title="원가">25.8%</div>
                                 <div id="pnlBarFees" class="bg-amber-500 h-full text-[11px] text-white flex items-center justify-center font-mono font-bold transition-all duration-500" style="width: 11.7%" title="판매수수료">11.7%</div>
                                 <div id="pnlBarProfit" class="bg-emerald-500 h-full text-[11px] text-white flex items-center justify-center font-mono font-bold transition-all duration-500" style="width: 62.5%" title="기여이익">62.5%</div>
                             </div>
@@ -6236,7 +6238,7 @@ HTML_TEMPLATE = r"""
                     <div class="grid grid-cols-3 gap-2 pt-2 border-t border-slate-100 text-center">
                         <div class="bg-rose-50/60 rounded-lg p-2 border border-rose-100">
                             <div class="text-[10px] text-rose-700 font-semibold flex items-center justify-center gap-1">
-                                <span class="w-1.5 h-1.5 rounded-full bg-rose-500"></span>원가·정책비용
+                                <span class="w-1.5 h-1.5 rounded-full bg-rose-500"></span>원가
                             </div>
                             <div id="pnlCostCard" class="text-xs font-bold font-mono text-slate-900 mt-0.5">0원</div>
                         </div>
@@ -6260,7 +6262,7 @@ HTML_TEMPLATE = r"""
             <div class="bg-white rounded-xl border border-slate-200 overflow-hidden shadow-xs">
                 <div class="p-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
                     <div class="flex flex-wrap items-center gap-2">
-                        <span id="pnlDetailTableTitle" class="font-bold text-xs text-slate-900">선택 월 세부 손익 및 정산 내역</span>
+                        <span id="pnlDetailTableTitle" class="font-bold text-xs text-slate-900">선택 월 세부손익 및 정산내역</span>
                         <span id="pnlChannelCountBadge" class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-100 text-slate-600">0건</span>
                     </div>
                     <div class="flex flex-wrap items-center gap-2">
@@ -6282,8 +6284,8 @@ HTML_TEMPLATE = r"""
                                 <th class="py-2.5 px-3 min-w-[140px]">구분 / 항목</th>
                                 <th class="py-2.5 px-2 text-center w-20 font-mono">건수 / 수량</th>
                                 <th class="py-2.5 px-2.5 text-right w-28 font-mono">매출액(원)</th>
-                                <th class="py-2.5 px-2.5 text-right w-28 font-mono">원가·정책비용(원)</th>
-                                <th class="py-2.5 px-2.5 text-right w-28 font-mono">정산비용·수수료(원)</th>
+                                <th class="py-2.5 px-2.5 text-right w-28 font-mono">원가(원)</th>
+                                <th class="py-2.5 px-2.5 text-right w-28 font-mono">비용(원)</th>
                                 <th class="py-2.5 px-2.5 text-right w-28 font-mono">기여이익(원)</th>
                                 <th class="py-2.5 px-3 text-right w-24 font-mono">마진율</th>
                             </tr>
@@ -15327,8 +15329,12 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                         <div class="card-amount ${deposit ? 'text-emerald-600' : 'text-rose-700'}">${safe(c[3])}</div>
                         <div class="card-meta"><time>${safe(c[0])}</time>${badge(safe(c[4]))}</div></article>`;
                 }
+                if (row.dataset?.pnlExpense === '' || row.dataset?.pnlExpenseGroup === '') {
+                    return `<article><h3>${safe(c[0])}</h3><div class="card-meta">${badge(safe(c[1]))}</div>
+                        <div class="card-amount">${safe(c[4])}</div></article>`;
+                }
                 return `<article><h3>${safe(c[0])}</h3><div class="card-meta">${badge(safe(c[1]))}</div>
-                    <dl class="card-metrics">${metric('매출액', safe(c[2]))}${metric('매출원가', safe(c[3]))}${metric('정산비용·수수료', safe(c[4]))}
+                    <dl class="card-metrics">${metric('매출액', safe(c[2]))}${metric('원가', safe(c[3]))}${metric('비용', safe(c[4]))}
                     ${metric('기여이익 (마진율)', safe(c[5]) + ' (' + safe(c[6]) + ')', text(c[5]).startsWith('-') ? 'text-rose-600' : 'text-emerald-700')}</dl></article>`;
             }).join('') || '<p class="p-3 text-xs text-slate-400">해당 조건의 내역이 없습니다.</p>';
         }
@@ -17693,6 +17699,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                     HOMETAX_SALES_MONTH_END_MISSING: '홈택스 매출 월말 자료 없음',
                     HOMETAX_PURCHASE_MONTH_END_MISSING: '홈택스 매입 월말 자료 없음',
                     MONTH_NOT_COMPLETE: '월 손익 계산 미완료',
+                    PRODUCT_LOGISTICS_MISSING: '미입력 물류비 확인 필요',
                     CLOSE_EVIDENCE_MISSING: '새 결산 자료 재생성 필요',
                     CLOSE_ARCHIVE_UNAVAILABLE: '확정 기록을 읽지 못해 월 손익을 표시할 수 없습니다',
                     CLOSE_CANDIDATE_STALE: '확정 해제 후 새 결산 후보 생성이 필요합니다'
@@ -17972,6 +17979,30 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                 + (item.previous_amount != null ? ` (참고: ${Number(item.previous_month.slice(5))}월 ${fmtWon(item.previous_amount)})` : ''));
             const isNegativeProfit = profit != null && profit < 0;
 
+            const basisRows = currentPnlMonth === 'all' ? sortedSeries : [activeData];
+            const showBreakdown = basisRows.length && basisRows.every(row => row.pnl_basis === 'purchase_logistics_v1');
+            const formatPnlAmount = amount => fmtWon(Math.sign(amount) * Math.round(Math.abs(amount)));
+            for (const [id, key] of [['pnlCostBreakdown', 'cost_breakdown'], ['pnlExpenseGroups', 'expense_groups']]) {
+                const list = document.getElementById(id);
+                if (!list) continue;
+                const subtotals = new Map();
+                if (showBreakdown) {
+                    for (const row of basisRows) {
+                        for (const [label, amount] of Object.entries(row[key] || {})) {
+                            subtotals.set(label, (subtotals.get(label) || 0) + amount);
+                        }
+                    }
+                }
+                const missingLogistics = showBreakdown && key === 'cost_breakdown'
+                    ? basisRows.reduce((count, row) => count + (row.logistics_missing_count || 0), 0) : 0;
+                // 합계가 '산출 불가'면 0원 분류는 미취합일 수 있어 숨기고, 나머지는 확인된 금액임을 밝힌다
+                const partial = subtotals.size > 0 && (key === 'cost_breakdown' ? cost : fees) == null;
+                list.innerHTML = [...subtotals].filter(([, amount]) => !partial || amount !== 0).map(([label, amount]) =>
+                    `<div class="flex flex-wrap justify-between gap-x-2"><dt>${escapeHtml(label)}</dt><dd class="font-mono">${formatPnlAmount(amount)}</dd></div>`
+                ).join('') + (partial ? '<div class="text-amber-800">확인된 금액만 표시 (일부 미취합)</div>' : '')
+                    + (missingLogistics ? `<div class="text-amber-800">물류비 미입력 ${missingLogistics}개</div>` : '');
+            }
+
             // 5. 핵심 손익 KPI 카드 5종 (0, 음수, null 및 쿠팡 잠정 vs 확정 순매출 범위 엄격 구분)
             const revTitleEl = document.getElementById('pnlRevenueTitle');
             const revDescEl = document.getElementById('pnlRevenueDesc');
@@ -17986,6 +18017,9 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                 } else if (currentPnlMonth === 'all' && sortedSeries.some(m => m.provisional || m.data_status === 'partial' || (m.close_status && m.close_status !== 'confirmed'))) {
                     revTitleEl.innerText = '누적 매출액';
                     revDescEl.innerText = `${periodStr} 합계 · 결산 확정 전 월 포함 (VAT포함)`;
+                } else if (activeData.pnl_basis === 'purchase_logistics_v1') {
+                    revTitleEl.innerText = '매출';
+                    revDescEl.innerText = isCouponDeducted ? '판매자쿠폰 차감 순매출 (VAT포함)' : '수집된 매출 (VAT포함)';
                 } else if (isProvisional && isCouponDeducted) {
                     revTitleEl.innerText = '잠정매출액 (쿠폰 차감)';
                     revDescEl.innerText = '쿠팡 원자료·정산서 기준 잠정';
@@ -18255,7 +18289,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                 if (barFees) { barFees.style.width = '0%'; barFees.innerText = ''; }
                 if (barProfit) { barProfit.style.width = '0%'; barProfit.innerText = ''; }
                 if (pnlStructSummary) {
-                        pnlStructSummary.innerHTML = `<span class="text-slate-500 font-mono">원가·정책비용 또는 수수료 데이터 미산출로 비용 구조를 계산할 수 없습니다.</span>`;
+                        pnlStructSummary.innerHTML = `<span class="text-slate-500 font-mono">원가 또는 비용 데이터 미산출로 비용 구조를 계산할 수 없습니다.</span>`;
                 }
             } else {
                 if (barCost) {
@@ -18277,9 +18311,9 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
                 }
                 if (pnlStructSummary) {
                     if (isNegativeProfit) {
-                        pnlStructSummary.innerHTML = `원가·정책비용 ${costRatio}% · 수수료 ${feeRatio}% · <strong class="text-rose-600 font-bold">기여이익 ${marginRatio}% (적자)</strong>`;
+                        pnlStructSummary.innerHTML = `원가 ${costRatio}% · 비용 ${feeRatio}% · <strong class="text-rose-600 font-bold">기여이익 ${marginRatio}% (적자)</strong>`;
                     } else {
-                        pnlStructSummary.innerHTML = `원가·정책비용 ${costRatio}% · 수수료 ${feeRatio}% · <strong class="text-emerald-700 font-bold">기여이익 ${marginRatio}%</strong>`;
+                        pnlStructSummary.innerHTML = `원가 ${costRatio}% · 비용 ${feeRatio}% · <strong class="text-emerald-700 font-bold">기여이익 ${marginRatio}%</strong>`;
                     }
                 }
             }
@@ -18315,7 +18349,7 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
             if (tableTitle) {
                 tableTitle.innerText = currentPnlMonth === 'all'
                     ? `${periodStr} 누적 세부 손익 및 비용 분석`
-                    : `${currentPnlMonth} 세부 손익 및 정산 내역`;
+                    : `${currentPnlMonth} 세부손익 및 정산내역`;
             }
 
             if (chDetailBody) {
@@ -18371,6 +18405,40 @@ const IS_SHARE_MODE = Boolean({{ 'true' if is_share_mode|default(false) else 'fa
 
                     if (chBadge) chBadge.innerText = `${sortedSeries.length}개월 누적 비교`;
                     chDetailBody.innerHTML = rowsHtml;
+                } else if (activeData.pnl_basis === 'purchase_logistics_v1') {
+                    const accounts = activeData.expense_accounts || [];
+                    const channels = {coupang_growth: '쿠팡 로켓그로스', coupang: '쿠팡 3P', smartstore: '스마트스토어', cafe24: '카페24', b2b: 'B2B'};
+                    if (chBadge) chBadge.innerText = `${accounts.length}개 비용 내역`;
+                    const accountNames = {
+                        C08_대행수수료: '플랜디에이 운영대행 수수료', C10_디자인마케팅: '디자인·마케팅', C11_인쇄판촉: '인쇄·판촉물',
+                        C13_입고운반용차: '입고·운반 용차', C14_C20_개미창고: '개미창고 보관·입고', C16_해외송금수수료: '해외송금수수료',
+                        C22_월비용: '월비용'
+                    };
+                    const groupOrder = ['판매수수료', '광고·마케팅', '운영대행', '창고·운송', '기타·일회성'];
+                    const rank = group => { const index = groupOrder.indexOf(group); return index < 0 ? groupOrder.length : index; };
+                    const groups = [...new Set(accounts.map(item => item.group))].sort((a, b) => rank(a) - rank(b));
+                    const expenseRow = item => {
+                        const name = [accountNames[item.account] || item.account, item.item, item.customer, item.date,
+                            item.recognized_on && item.recognized_on !== item.date ? `귀속 ${item.recognized_on}` : null,
+                            channels[item.channel] || item.channel].filter(Boolean).join(' · ');
+                        return `<tr data-pnl-expense class="hover:bg-slate-50">
+                            <td class="py-2.5 pl-6 pr-3">${escapeHtml(name)}</td>
+                            <td class="py-2.5 px-2 text-center text-slate-500">${escapeHtml(item.group)}</td>
+                            <td></td><td></td>
+                            <td class="py-2.5 px-2.5 text-right font-mono">${formatPnlAmount(item.amount)}</td>
+                            <td></td><td></td></tr>`;
+                    };
+                    chDetailBody.innerHTML = groups.map(group => {
+                        const items = accounts.filter(item => item.group === group)
+                            .sort((a, b) => a.account.localeCompare(b.account, 'ko') || String(a.date || '').localeCompare(String(b.date || '')));
+                        const subtotal = items.reduce((sum, item) => sum + item.amount, 0);
+                        return `<tr data-pnl-expense-group class="bg-slate-100 font-bold border-t border-slate-300">
+                            <td class="py-2.5 px-3 text-slate-900">${escapeHtml(group)} 소계</td>
+                            <td class="py-2.5 px-2 text-center text-slate-600">${items.length}건</td>
+                            <td></td><td></td>
+                            <td class="py-2.5 px-2.5 text-right font-mono">${formatPnlAmount(subtotal)}</td>
+                            <td></td><td></td></tr>` + items.map(expenseRow).join('');
+                    }).join('') || '<tr><td colspan="7" class="p-3 text-slate-500">집계된 비용 내역이 없습니다.</td></tr>';
                 } else if (activeData.fee_breakdown && Object.keys(activeData.fee_breakdown).length > 0) {
                     // Case A: fee_breakdown 정산 상세 항목
                     const fb = activeData.fee_breakdown;
